@@ -43,12 +43,21 @@ void memory_init() {
     vm_set(kStackBase + kStackSize, end - (kStackBase + kStackSize), kMemInaccessible, 0);
 }
 
+// Both change the protection of pages the kept vertex buffers may watch (write_watch.cpp): those count as written,
+// and the watch's lock keeps a concurrent protect from landing between the two.
 bool commit(uint64_t addr, uint64_t size) {
-    return plat::commit(addr, size);
+    plat::page_watch_lock();
+    bool ok = plat::commit(addr, size);
+    plat::page_watch_forget_locked(addr, size);
+    plat::page_watch_unlock();
+    return ok;
 }
 
 void decommit(uint64_t addr, uint64_t size) {
+    plat::page_watch_lock();
     plat::decommit(addr, size);
+    plat::page_watch_forget_locked(addr, size);
+    plat::page_watch_unlock();
 }
 
 uint64_t kernel_alloc(uint64_t size, uint64_t align) {

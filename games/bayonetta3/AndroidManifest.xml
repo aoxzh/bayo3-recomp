@@ -41,6 +41,9 @@
         android:isGame="true"
         android:appCategory="game"
         android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen">
+        <!-- Performance and Battery game modes for the system's game dashboard / the vendor's game space
+             (res/xml/game_mode_config.xml). -->
+        <meta-data android:name="android.game_mode_config" android:resource="@xml/game_mode_config" />
         <!-- The home screen (games/bayonetta3/java): data checks, the performance profile and a few settings, written to
              <data root>/config.txt before it starts the game below. -->
         <activity

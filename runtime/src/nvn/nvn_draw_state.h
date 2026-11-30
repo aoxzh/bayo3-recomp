@@ -172,6 +172,19 @@ Upload dedup_upload(const uint8_t* p, uint64_t size, uint64_t padded, uint64_t a
 void dedup_reset();                                     // at each submit
 void dedup_invalidate(const uint8_t* p, uint64_t size);  // guest bytes written during the replay
 void dedup_log();
+// nvn_kept.cpp: kept vertex and index buffers (Witch-Time's finding 140). Reached through these hooks, which
+// kept_register (nvn_vk.cpp, at device creation) fills: the unit tests that link a single replay source without it
+// see null hooks and the ring path.
+struct KeptHooks {
+    bool (*upload)(const uint8_t* p, uint64_t size, uint64_t padded, Upload& out, bool index) = nullptr;
+    void (*cpu_write)(const uint8_t* p, uint64_t size) = nullptr;
+    void (*log)(uint64_t frames) = nullptr;
+};
+inline KeptHooks& kept_hooks() {
+    static KeptHooks h;
+    return h;
+}
+void kept_register();
 // nvn_written.cpp: compute results within a submit (docs/nvn/GLITCH-PLAN.md G5), one copy per written guest range.
 bool written_separate();  // NX_COMPUTE_SEPARATE=1: a copy per binding, as before
 // A dispatch's storage binding it writes: the range's copy (made, reused or merged), kAlign aligned. `fills_range`: the

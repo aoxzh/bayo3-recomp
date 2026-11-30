@@ -29,6 +29,8 @@
 #include <vector>
 
 #include "nvn_vk.h"
+#include "nvn_draw_state.h"
+#include "nvn_tex_prep.h"
 #include "nvn_astc_bc7.h"
 #include "nvn_compute_keep.h"
 #include "nvn_draw_frame_stats.h"
@@ -467,6 +469,8 @@ bool init() {
         log("nvn/vk: upload ring %llu MB", (unsigned long long)ring_mb);
         make_upload_buffer(ring_mb << 20);
     }
+    replay::kept_register();  // nvn_kept.cpp: kept vertex and index buffers
+    tex_prep_register();      // nvn_tex_prep.cpp: background texture untile / ASTC decode
     if (async_gpu())
         frame_init(g_pool, g_family, g_upload, g_upload_ptr, g_upload_size, g_upload_host_cached);  // the slots' ring
     else

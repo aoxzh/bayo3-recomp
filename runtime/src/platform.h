@@ -116,6 +116,21 @@ void write_watch_remove(uint64_t addr);
 // lo/hi (optional): the written bytes as [lo, hi) from addr, page-rounded; [0, UINT64_MAX) when unknown, empty when none.
 bool write_watch_take(uint64_t addr, uint64_t* lo = nullptr, uint64_t* hi = nullptr);
 bool write_watch_fault(void* at);
+// Page watches (write_watch.cpp, POSIX; the kept vertex buffers of nvn_kept.cpp): protect returns a stamp (0: not
+// watched), written says whether a store reached the range since that stamp (true when unknown). forget (commit and
+// decommit, between lock and unlock) and host_write (before the kernel or the runtime writes guest memory past the
+// fault handler) count their pages as written.
+bool page_watch_on();
+uint64_t page_watch_protect(uint64_t addr, uint64_t size);
+bool page_watch_written(uint64_t addr, uint64_t size, uint64_t stamp);
+void page_watch_lock();
+void page_watch_unlock();
+void page_watch_forget_locked(uint64_t addr, uint64_t size);
+void page_watch_host_write(const void* p, uint64_t size);
+struct PageWatchStats { uint64_t faults = 0, protects = 0, failed = 0; };
+PageWatchStats page_watch_stats();  // since the last call
+bool page_watch_fault(uint64_t page);  // a store faulted in this page: true when it was watched (now writable)
+long page_watch_win_handler(void* exception_pointers);  // Windows: the vectored exception handler
 // NX_LATE_GUARD=1 (write_watch.cpp): the whole pages of the ranges a released guest should not touch before their
 // write-backs land are made inaccessible, and each first access is recorded and let through.
 struct LateGuardEvent {

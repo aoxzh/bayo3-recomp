@@ -207,7 +207,7 @@ if(NX_TESTS AND NOT ANDROID)
                     "VULKAN_HEADERS=${NX_TEST_VULKAN_INCLUDE}"
                     "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/nvn_sdl_gamepad_test.py")
             set_tests_properties(nvn_sdl_gamepad PROPERTIES SKIP_RETURN_CODE 77)
-            foreach(check IN ITEMS command buffer_copy pipeline host_consumers stage_binding zcull indirect fence alpha program record_batch dedup image_retire)
+            foreach(check IN ITEMS command buffer_copy pipeline host_consumers stage_binding zcull indirect fence alpha program record_batch dedup image_retire tex_prep)
                 add_test(NAME bayonetta3_nvn_${check}
                     COMMAND "${CMAKE_COMMAND}" -E env "CXX=${CMAKE_CXX_COMPILER}"
                         "VULKAN_HEADERS=${NX_TEST_VULKAN_INCLUDE}"
@@ -403,6 +403,7 @@ set(NX_RUNTIME_SOURCES
     runtime/src/perf_hint.cpp
     runtime/src/frame_stats.cpp
     runtime/src/write_watch.cpp
+    runtime/src/page_watch.cpp
     runtime/src/nvn/nvn_caps.cpp
     runtime/src/nvn/nvn_renderpass.cpp
     runtime/src/nvn/nvn_gpu_busy.cpp
@@ -432,6 +433,7 @@ set(NX_RUNTIME_SOURCES
     runtime/src/nvn/nvn_image.cpp
     runtime/src/nvn/nvn_frames.cpp
     runtime/src/nvn/nvn_dedup.cpp
+    runtime/src/nvn/nvn_kept.cpp
     runtime/src/nvn/nvn_written.cpp
     runtime/src/nvn/nvn_replay.cpp
     runtime/src/nvn/nvn_debug.cpp
@@ -445,6 +447,7 @@ set(NX_RUNTIME_SOURCES
     runtime/src/nvn/nvn_stencil.cpp
     runtime/src/nvn/nvn_pipeline_cache.cpp
     runtime/src/nvn/nvn_upload.cpp
+    runtime/src/nvn/nvn_tex_prep.cpp
     runtime/src/nvn/nvn_astc.cpp
     runtime/src/nvn/nvn_astc_bc7.cpp
     runtime/src/nvn/nvn_bc7_encode.cpp

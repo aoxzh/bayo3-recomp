@@ -183,6 +183,7 @@ void draw_command(VkCommandBuffer cb, const Cmd& c, const CmdList& list, const T
                     copy_behind::wait_for(p, list.blobs[c.blob].size());
                     std::memcpy(p, list.blobs[c.blob].data(), list.blobs[c.blob].size());
                     dedup_invalidate(p, list.blobs[c.blob].size());
+                    if (auto* k = kept_hooks().cpu_write) k(p, list.blobs[c.blob].size());
                     written_cpu_write(p, list.blobs[c.blob].size());
                 }
             break;
@@ -198,6 +199,7 @@ void draw_command(VkCommandBuffer cb, const Cmd& c, const CmdList& list, const T
                 copy_behind::wait_for(p, sizeof v);
                 std::memcpy(p, v, sizeof v);
                 dedup_invalidate(p, sizeof v);
+                if (auto* k = kept_hooks().cpu_write) k(p, sizeof v);
                 written_cpu_write(p, sizeof v);
                 // Bisection: an engine that culls with a counter reads one specific type; a made-up value of the wrong
                 // kind makes it cull everything (the scene disappears while the UI keeps drawing).

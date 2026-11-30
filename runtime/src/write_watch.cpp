@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
+#include <new>
 
 #include "platform.h"
 
@@ -86,6 +87,8 @@ void write_watch_remove(uint64_t addr) {
     for (Watch& w : g_watches)
         if (w.addr == addr) {
             if (g_diag.load(std::memory_order_relaxed)) g_removes.fetch_add(1, std::memory_order_relaxed);
+            // Page-watched pages in it become writable unseen: they count as written (page_watch_host_write).
+            page_watch_host_write(reinterpret_cast<void*>(w.begin.load()), w.end - w.begin);
             mprotect(reinterpret_cast<void*>(w.begin.load()), w.end - w.begin, PROT_READ | PROT_WRITE);
             w.begin = w.end = 0;
             w.addr = 0;
@@ -122,10 +125,10 @@ bool write_watch_fault(void* at) {
             for (uint64_t cur = w.hi; page + page_size() > cur && !w.hi.compare_exchange_weak(cur, page + page_size());) {}
             w.written = true, hit = true;
         }
-    if (hit) {
-        if (g_diag.load(std::memory_order_relaxed)) g_faults.fetch_add(1, std::memory_order_relaxed);
-        mprotect(reinterpret_cast<void*>(a & ~(page_size() - 1)), page_size(), PROT_READ | PROT_WRITE);
-    }
+    if (hit && g_diag.load(std::memory_order_relaxed)) g_faults.fetch_add(1, std::memory_order_relaxed);
+    // A page both kinds of watch cover: the page watch's record and unprotect (under its lock) serve both.
+    if (page_watch_fault(page)) return true;
+    if (hit) mprotect(reinterpret_cast<void*>(page), page_size(), PROT_READ | PROT_WRITE);
     return hit;
 }
 

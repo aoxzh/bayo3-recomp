@@ -640,6 +640,7 @@ bool async_gpu() {
 
 FrameTimes& frame_times() { return g_times; }
 uint64_t frame_completed() { return g_completed; }
+uint64_t frame_recording_serial() { return g_submitted + 1; }
 uint32_t frame_part_count() { return g_part_count; }
 
 void frame_init(VkCommandPool pool, uint32_t family, VkBuffer ring, uint8_t* ring_ptr, uint64_t ring_size,

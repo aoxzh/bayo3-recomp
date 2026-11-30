@@ -1029,6 +1029,7 @@ void draw_log_stats(uint64_t window) {
     g_compute_barriers = g_compute_ends = 0;
     if (g_vertex_barriers) log("nvn passes: %llu vertex-read barriers (G4)", (unsigned long long)g_vertex_barriers);
     dedup_log();
+    if (auto* k = kept_hooks().log) k(window);
     render_pass_log();
     written_log(window);
     sampled_ready_log();

@@ -3,11 +3,19 @@
 // runtime/game_shim_eh.c (Morton split and quadtree wrapper) and
 // runtime/quad_walk.h (homogeneous-node classification). Game-specific guards
 // and CPU-state handling below are for the Bayonetta 3 1.2 generated bodies.
+//
+// NX_HOSTFN_CHECK=1 (the comparison check, as Witch-Time's WT_HOSTFN_CHECK / WT_QUADWALK_CHECK): each call works out
+// the native answer, then runs the lifted body instead (found through the module's table) and compares what it
+// left: the two outputs and x0 for the Morton split, x0 for the quadtree walk. The game sees the lifted result.
+// Differences are logged; a line every 2^n comparisons says how many were made. NX_HOSTFN=0: both off (lifted).
 #include <nx/b3_guest_fastpaths.h>
 #include <nx/cpu.h>
+#include <nx/runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 
@@ -27,9 +35,40 @@ bool overlaps(uint64_t a, uint64_t a_end, uint64_t b, uint64_t b_end) {
     return a < b_end && b < a_end;
 }
 
+int mode() {  // 0: lifted only, 1: native, 2: native answer compared with the lifted run
+    static const int m = [] {
+        const char* off = std::getenv("NX_HOSTFN");
+        if (off && off[0] == '0') return 0;
+        const char* e = std::getenv("NX_HOSTFN_CHECK");
+        return e && e[0] == '1' ? 2 : 1;
+    }();
+    return m;
+}
+thread_local bool t_lifted = false;  // inside a checked call's lifted run: every nested call stays lifted
+
+// The lifted body of the main-module function at `offset`, found from the caller's return address (callers are in
+// the main module).
+Fn lifted(const CPU& c, uint64_t offset) {
+    const LoadedModule* m = module_at(c.x[30]);
+    if (!m || !m->table || offset >= m->size) return nullptr;
+    return m->table[offset / 4];
+}
+
+struct CheckCount {
+    std::atomic<uint64_t> made{0}, differed{0};
+};
+void counted(CheckCount& k, const char* what, bool same) {
+    const uint64_t n = k.made.fetch_add(1) + 1;
+    const uint64_t d = same ? k.differed.load() : k.differed.fetch_add(1) + 1;
+    if ((n & (n - 1)) == 0) log("b3/hostfn check: %s: %llu compared with the lifted body, %llu differed", what,
+                                (unsigned long long)n, (unsigned long long)d);
+}
+CheckCount g_morton_check, g_quad_check;
+
 }  // namespace
 
 bool try_morton_split(CPU& c) {
+    if (t_lifted || !mode()) return false;
     const uint64_t a = c.x[1], b = c.x[2], sp = c.x[31];
     constexpr uint64_t max = std::numeric_limits<uint64_t>::max();
     if (!a || !b || a > max - 4 || b > max - 4 || sp < 32 ||
@@ -41,6 +80,19 @@ bool try_morton_split(CPU& c) {
     const uint32_t value = uint32_t(c.x[0]);
     const uint32_t even = even_bits16(value);
     const uint32_t odd = even_bits16(value >> 1);
+    if (mode() == 2)
+        if (Fn f = lifted(c, 0xB382C0)) {
+            t_lifted = true;
+            f(c);
+            t_lifted = false;
+            const uint32_t got_a = nx::ld<uint32_t>(a), got_b = nx::ld<uint32_t>(b), got_x0 = uint32_t(c.x[0]);
+            const bool same = got_a == even && got_b == odd && got_x0 == odd;
+            if (!same && g_morton_check.differed.load() < 10)
+                log("b3/hostfn check: DIFFERS: morton split of %08x: native %08x %08x, lifted %08x %08x x0 %08x", value,
+                    even, odd, got_a, got_b, got_x0);
+            counted(g_morton_check, "morton split", same);
+            return true;
+        }
     // The generated body writes the even result before the odd result.
     nx::st<uint32_t>(a, even);
     nx::st<uint32_t>(b, odd);
@@ -53,6 +105,7 @@ bool try_morton_split(CPU& c) {
 }
 
 bool try_quad_walk(CPU& c) {
+    if (t_lifted || !mode()) return false;
     const int32_t depth = int32_t(uint32_t(c.x[7]));
     const uint64_t sp = c.x[31];
     constexpr uint64_t max = std::numeric_limits<uint64_t>::max();
@@ -108,6 +161,18 @@ bool try_quad_walk(CPU& c) {
         }
     }
 
+    if (mode() == 2)
+        if (Fn f = lifted(c, 0x7E1FE4)) {
+            t_lifted = true;
+            f(c);
+            t_lifted = false;
+            const bool same = c.x[0] == (different ? 1u : 0u);
+            if (!same && g_quad_check.differed.load() < 10)
+                log("b3/hostfn check: DIFFERS: quadtree node %u (depth %d, %ux%u): native %d, lifted %llu", index, depth,
+                    width, height, different ? 1 : 0, (unsigned long long)c.x[0]);
+            counted(g_quad_check, "quadtree walk", same);
+            return true;
+        }
     c.x[0] = different ? 1 : 0;
     // The generated epilogue restores d8..d15 via zero-extending loads.
     for (int i = 8; i <= 15; ++i) c.v[i].u64[1] = 0;

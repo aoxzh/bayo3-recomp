@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android's game modes (API 33+, GameManager): without this file the system offers the game only "standard", so a
+     phone's game dashboard or game space cannot put it in Performance mode. The runtime reads the mode the player picks
+     (Report.gameMode, perf_hint.cpp's ADPF session) and does not change its own frame pacing for it. -->
+<game-mode-config xmlns:android="http://schemas.android.com/apk/res/android"
+    android:supportsPerformanceGameMode="true"
+    android:supportsBatteryGameMode="true"
+    android:allowGameAngleDriver="false"
+    android:allowGameDownscaling="false"
+    android:allowGameFpsOverride="false" />

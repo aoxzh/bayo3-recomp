@@ -483,6 +483,8 @@ void GetFileSize(CPU& c) {  // (s64* out, FileHandle)
 }
 
 uint32_t read_at(const File& file, int64_t off, uint64_t buf, uint64_t size, uint64_t& n) {
+    // The kernel cannot store into a page the kept vertex buffers watch read-only (write_watch.cpp): EFAULT.
+    plat::page_watch_host_write(reinterpret_cast<const void*>(buf), size > (1ull << 40) ? 0 : size);
     if (!(file.mode & 1)) return kReadNotPermitted;
     if (off < 0) return kInvalidOffset;
     if (size > uint64_t(std::numeric_limits<int64_t>::max()) - uint64_t(off)) return kInvalidSize;

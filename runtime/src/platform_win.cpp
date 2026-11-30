@@ -1101,6 +1101,8 @@ int main() {
     std::atexit(nx::plat::drop_timer_resolution);
     nx::plat::start_memory_guard();  // before anything can grow: a leak must never freeze the machine (memguard_win.cpp)
     SetUnhandledExceptionFilter(crash_handler);
+    // The kept vertex buffers' page watch (page_watch.cpp): stores into watched pages, before anything else sees them.
+    AddVectoredExceptionHandler(1, [](EXCEPTION_POINTERS* e) -> LONG { return LONG(nx::plat::page_watch_win_handler(e)); });
     if (const char* t = std::getenv("NX_THROW_TRACE"); t && *t == '1') AddVectoredExceptionHandler(1, throw_tracer);
     if (const char* w = std::getenv("NX_WATCH")) {
         g_watch = std::strtoull(w, nullptr, 16);

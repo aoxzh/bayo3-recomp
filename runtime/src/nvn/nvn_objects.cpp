@@ -11,6 +11,7 @@
 #include "nvn_image_retire.h"
 #include "nvn_texture_span.h"
 #include "nvn_ultrawide.h"
+#include "nvn_tex_prep.h"
 #include "platform.h"
 #include "movie.h"
 
@@ -430,6 +431,7 @@ void TextureInitialize(CPU& c) {  // NVNboolean (NVNtexture*, const NVNtextureBu
         t.memory = pool_host(*p, t.offset);
         t.gpu = p->gpu + t.offset;
     }
+    if (auto submit = tex_prep_hooks().submit) submit(t);
     if (g_trace || trace_textures())
         log("nvn: texture %llx: memory %llx target %u format %#x %ux%ux%u levels %u samples %u flags %x size %llx block height %u "
             "swizzle %u%u%u%u", (unsigned long long)guest, (unsigned long long)t.memory, t.target, t.format, t.width, t.height, t.depth, t.levels,

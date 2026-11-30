@@ -235,6 +235,7 @@ void frame_finish_fenced(); // same completion semantics, separately measured fe
 uint64_t frame_upload_used();
 uint64_t frame_ring_size();  // the slots' upload ring (0: synchronous submits, no ring)
 uint64_t frame_completed();  // the serial of the last retired submit (for free_retired_images)
+uint64_t frame_recording_serial();  // the serial the submit being recorded will have (frame_completed reaches it when done)
 Upload frame_upload_alloc(uint64_t size, uint64_t align);
 VkDescriptorSet frame_descriptor_set(VkDescriptorSetLayout layout);
 // Pipelined: a submit with dispatches is split after the last one; its first part is queued at once and carries the

@@ -954,7 +954,11 @@ bool draw_inputs(VkCommandBuffer cb, const ShaderInfo* vs, bool indexed, const C
         const uint8_t* p = r.address ? guest_bytes(r.address) : nullptr;
         uint64_t size = p ? std::min<uint64_t>(r.size, 64ull << 20) : 0;
         const uint64_t t0 = prof ? plat::monotonic_ns() : 0;
-        in.vertex[s] = read_upload(cb, p, size, std::max<uint64_t>((size + 15) & ~15ull, 16), 16);
+        const uint64_t padded = std::max<uint64_t>((size + 15) & ~15ull, 16);
+        // A stream no GPU write of this submit meets: its kept buffer when it has one (nvn_kept.cpp).
+        auto* kept = kept_hooks().upload;
+        if (!(kept && p && !written_overlaps(p, size) && kept(p, size, padded, in.vertex[s], false)))
+            in.vertex[s] = read_upload(cb, p, size, padded, 16);
         if (prof) g_in_streams++, g_in_bytes += size, g_in_upload_ns += plat::monotonic_ns() - t0;
     }
     if (!indexed) return true;
@@ -973,7 +977,10 @@ bool draw_inputs(VkCommandBuffer cb, const ShaderInfo* vs, bool indexed, const C
         return true;
     }
     uint64_t bytes = uint64_t(count) * index_size(c.mask);
-    if (!written_read(cb, p, bytes, bytes, index_size(c.mask), in.index)) in.index = upload(p, bytes, 16);
+    if (!written_read(cb, p, bytes, bytes, index_size(c.mask), in.index)) {
+        auto* kept = kept_hooks().upload;
+        if (!(kept && kept(p, bytes, bytes, in.index, true))) in.index = upload(p, bytes, 16);
+    }
     return true;
 }
 

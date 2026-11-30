@@ -1,5 +1,6 @@
 #include <nx/b3_guest_fastpaths.h>
 #include <nx/cpu.h>
+#include <nx/runtime.h>
 
 #include <array>
 #include <cstdint>
@@ -7,6 +8,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
+
+namespace nx {
+const LoadedModule* module_at(uint64_t) { return nullptr; }
+void log(const char*, ...) {}
+}  // namespace nx
 
 void main_00B382C0(nx::CPU&);
 void main_007E1FE4(nx::CPU&);

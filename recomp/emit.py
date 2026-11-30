@@ -111,6 +111,7 @@ class Reg:
 
 
 # Mixins with more handlers; they import the helpers defined above.
+from . import b3_hooks  # noqa: E402
 from .emit_ext import ExtOps  # noqa: E402
 from .emit_vldst import VecLdSt  # noqa: E402
 from .emit_int import IntOps  # noqa: E402
@@ -118,9 +119,16 @@ from .emit_fp import FpOps  # noqa: E402
 from .emit_neon import NeonOps  # noqa: E402
 from .emit_neon_wide import NeonWideOps  # noqa: E402
 
+_RE_CX = re.compile(r"\bc\.x\[(\d+)\]")
+_RE_CV = re.compile(r"\bc\.v\[(\d+)\]")
+_RE_WX = re.compile(r"\bc\.x\[(\d+)\]\s*(?:[+\-*/%&|^]|<<|>>)?=(?!=)")
+_RE_WV = re.compile(r"\bc\.v\[(\d+)\](?:\.[A-Za-z0-9_]+|\[[^\]]+\])*\s*(?:[+\-*/%&|^]|<<|>>)?=(?!=)")
+_FL = "/*FL*/"
+_RL = "/*RL*/"
+
 
 class Emitter(ExtOps, VecLdSt, IntOps, FpOps, NeonOps, NeonWideOps):
-    def __init__(self, an, prefix="sub"):
+    def __init__(self, an, prefix="sub", local_regs=None):
         self.an = an
         self.m = an.module
         self.cs = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM)
@@ -130,6 +138,9 @@ class Emitter(ExtOps, VecLdSt, IntOps, FpOps, NeonOps, NeonWideOps):
         # Debug: NX_TRACE_SP=0xADDR,... logs SP after every instruction that changes it in those functions.
         import os
         self.trace_sp = {int(x, 16) for x in os.environ.get("NX_TRACE_SP", "").split(",") if x}
+        if local_regs is None:
+            local_regs = os.environ.get("NX_LOCAL_REGS", "1") != "0"
+        self.local_regs = bool(local_regs)
         self.unhandled = collections.Counter()
         self.handled = 0
 
@@ -184,8 +195,8 @@ class Emitter(ExtOps, VecLdSt, IntOps, FpOps, NeonOps, NeonWideOps):
             self.labels.add(t)
             return f"goto L_{t:X};"
         if t in self.entries:
-            return f"{{ {self.fn(t)}(c); return; }}"
-        return f"{{ nx::call(c, {B} + {t:#x}ull); return; }}"
+            return f"{{ {_FL}{self.fn(t)}(c); return; }}"
+        return f"{{ {_FL}nx::call(c, {B} + {t:#x}ull); return; }}"
 
     # ---- memory addressing --------------------------------------------------------------------------------
 
@@ -237,7 +248,7 @@ class Emitter(ExtOps, VecLdSt, IntOps, FpOps, NeonOps, NeonWideOps):
             i = insns[a]
             if i is None:
                 word = struct.unpack_from("<I", code, a - f.start)[0]
-                body.append((a, f"nx::unimpl(c, {B} + {a:#x}ull, \"undecodable {word:#010x}\");"))
+                body.append((a, f"{{ {_FL}nx::unimpl(c, {B} + {a:#x}ull, \"undecodable {word:#010x}\"); }}", ""))
                 last_term = True
                 continue
             try:
@@ -246,27 +257,69 @@ class Emitter(ExtOps, VecLdSt, IntOps, FpOps, NeonOps, NeonWideOps):
             except Unhandled as e:
                 self.unhandled[i.mnemonic] += 1
                 txt = f"{i.mnemonic} {i.op_str}".replace('"', "'")
-                stmt = f"nx::unimpl(c, {B} + {a:#x}ull, \"{txt}\"); // {e}"
+                stmt = f"{{ {_FL}nx::unimpl(c, {B} + {a:#x}ull, \"{txt}\"); }} // {e}"
             if f.start in self.trace_sp and ("sp" in i.op_str.split(",")[0] or "[sp" in i.op_str and i.writeback):
                 stmt += f" nx::trace_sp(c, {B} + {a:#x}ull);"
-            body.append((a, f"{stmt} // {i.mnemonic} {i.op_str}"))
+            body.append((a, stmt, f" // {i.mnemonic} {i.op_str}"))
             last_term = i.mnemonic in ("b", "br", "ret", "udf", "brk") or stmt.endswith("return; }")
         out = [f"void {self.fn(f.start)}(nx::CPU& NX_RESTRICT c) {{"]
         sj = self.setjmp_sites
+        use_local = (self.local_regs and not sj and f.start not in self.trace_sp
+                     and not (self.prefix == "main" and f.start in b3_hooks.FPS_FUNCTIONS))
+        flush_s = ""
+        reload_s = ""
+        if use_local:
+            used_x, used_v, written_x, written_v = set(), set(), set(), set()
+            for _, stmt, _ in body:
+                code_part = stmt.split(" // ", 1)[0]
+                for m in _RE_CX.finditer(code_part):
+                    used_x.add(int(m.group(1)))
+                for m in _RE_CV.finditer(code_part):
+                    used_v.add(int(m.group(1)))
+                for m in _RE_WX.finditer(code_part):
+                    written_x.add(int(m.group(1)))
+                for m in _RE_WV.finditer(code_part):
+                    written_v.add(int(m.group(1)))
+            if not used_x and not used_v:
+                use_local = False
+            else:
+                sx, sv = sorted(used_x), sorted(used_v)
+                wx, wv = sorted(written_x), sorted(written_v)
+                if sx:
+                    out.append("    uint64_t " + ", ".join(f"rx{n} = c.x[{n}]" for n in sx) + ";")
+                if sv:
+                    out.append("    nx::V128 " + ", ".join(f"rv{n} = c.v[{n}]" for n in sv) + ";")
+                fp = [f"c.x[{n}] = rx{n};" for n in wx] + [f"c.v[{n}] = rv{n};" for n in wv]
+                rp = [f"rx{n} = c.x[{n}];" for n in sx] + [f"rv{n} = c.v[{n}];" for n in sv]
+                flush_s = (" ".join(fp) + " ") if fp else ""
+                reload_s = (" " + " ".join(rp)) if rp else ""
         if sj:
             # Functions that call setjmp run inside a try: a longjmp on one of their buffers resumes after the call.
             out.append(f"    nx::JmpState js_[{len(sj)}]; int jr_ = -1;")
             out.append("    for (;;) { try {")
             cases = " ".join(f"case {k}: goto L_{a:X};" for k, a in enumerate(sj))
             out.append(f"    switch (jr_) {{ {cases} default: break; }}")
-        for a, stmt in body:
+        for a, stmt, cmt in body:
             if a in self.labels:
                 out.append(f"L_{a:X}:;")
-            out.append("    " + stmt)
+            if use_local:
+                if " // " in stmt:
+                    code_part, tail = stmt.split(" // ", 1)
+                    code_part = _RE_CX.sub(r"rx\1", code_part)
+                    code_part = _RE_CV.sub(r"rv\1", code_part)
+                    code_part = code_part.replace(_FL, flush_s).replace(_RL, reload_s)
+                    stmt = code_part + " // " + tail
+                else:
+                    stmt = _RE_CX.sub(r"rx\1", stmt)
+                    stmt = _RE_CV.sub(r"rv\1", stmt)
+                    stmt = stmt.replace(_FL, flush_s).replace(_RL, reload_s)
+            else:
+                stmt = stmt.replace(_FL, "").replace(_RL, "")
+            out.append("    " + stmt + cmt)
         if not last_term:
             # Falls off the end: continue into whatever follows.
-            out.append("    " + (f"{self.fn(f.end)}(c);" if f.end in self.entries else
-                                 f"nx::call(c, {B} + {f.end:#x}ull);"))
+            fall = f"{self.fn(f.end)}(c);" if f.end in self.entries else f"nx::call(c, {B} + {f.end:#x}ull);"
+            out.append("    " + (flush_s + fall if use_local else fall))
         if sj:
             out.append("    return;")
             out.append("    } catch (const nx::LongJmp& e_) {")
@@ -305,11 +358,11 @@ class Emitter(ExtOps, VecLdSt, IntOps, FpOps, NeonOps, NeonWideOps):
             self.labels.add(i.address + 4)
             return f"js_[{k}].save(c); c.x[0] = 0;"
         call = f"{self.fn(t)}(c);" if t in self.entries else f"nx::call(c, {B} + {t:#x}ull);"
-        return f"c.x[30] = {B} + {i.address + 4:#x}ull; {call}"
+        return f"c.x[30] = {B} + {i.address + 4:#x}ull; {_FL}{call}{_RL}"
 
     def i_blr(self, f, i, ops):
         r = self.regop(i, ops[0])
-        return f"{{ uint64_t t = {r.r()}; c.x[30] = {B} + {i.address + 4:#x}ull; nx::call(c, t); }}"
+        return f"{{ uint64_t t = {r.r()}; c.x[30] = {B} + {i.address + 4:#x}ull; {_FL}nx::call(c, t);{_RL} }}"
 
     def i_br(self, f, i, ops, jt):
         r = self.regop(i, ops[0])
@@ -317,13 +370,13 @@ class Emitter(ExtOps, VecLdSt, IntOps, FpOps, NeonOps, NeonWideOps):
             cases = " ".join(f"case {B} + {t:#x}ull: goto L_{t:X};" for t in jt[i.address])
             for t in jt[i.address]:
                 self.labels.add(t)
-            return f"switch ({r.r()}) {{ {cases} default: nx::call(c, {r.r()}); return; }}"
-        return f"{{ nx::call(c, {r.r()}); return; }}"
+            return f"switch ({r.r()}) {{ {cases} default: {_FL}nx::call(c, {r.r()}); return; }}"
+        return f"{{ {_FL}nx::call(c, {r.r()}); return; }}"
 
     def i_ret(self, f, i, ops):
         if ops and self.regop(i, ops[0]).n != 30:
-            return f"{{ nx::call(c, {self.regop(i, ops[0]).r()}); return; }}"
-        return "return;"
+            return f"{{ {_FL}nx::call(c, {self.regop(i, ops[0]).r()}); return; }}"
+        return f"{{ {_FL}return; }}"
 
     def i_cbz(self, f, i, ops):
         return f"if ({self.regop(i, ops[0]).r()} == 0) {self.goto_or_tail(f, self.target(ops[1]))}"
@@ -411,13 +464,13 @@ class Emitter(ExtOps, VecLdSt, IntOps, FpOps, NeonOps, NeonWideOps):
         return "nx::clrex(c);"
 
     def i_udf(self, f, i, ops):
-        return f"nx::unimpl(c, {B} + {i.address:#x}ull, \"udf\");"
+        return f"{{ {_FL}nx::unimpl(c, {B} + {i.address:#x}ull, \"udf\"); }}"
 
     def i_brk(self, f, i, ops):
-        return f"nx::unimpl(c, {B} + {i.address:#x}ull, \"brk\");"
+        return f"{{ {_FL}nx::unimpl(c, {B} + {i.address:#x}ull, \"brk\"); }}"
 
     def i_svc(self, f, i, ops):
-        return f"nx::svc(c, {ops[0].imm}, {B} + {i.address:#x}ull);"
+        return f"{{ {_FL}nx::svc(c, {ops[0].imm}, {B} + {i.address:#x}ull);{_RL} }}"
 
     def sysreg(self, i):
         word = struct.unpack("<I", bytes(i.bytes))[0]

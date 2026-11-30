@@ -18,6 +18,7 @@
 #include "nvn_copy_behind.h"
 #include "nvn_pipeline.h"
 #include "nvn_draw_state.h"
+#include "nvn_tex_prep.h"
 #include "nvn_tiling.h"
 #include "platform.h"
 
@@ -321,6 +322,7 @@ void upload_cost_log(uint64_t frames) {
             double(g_cost_untile) / 1e6 / double(frames), double(g_cost_stage) / 1e6 / double(frames),
             double(g_cost_decode) / 1e6 / double(frames));
     g_cost_total = g_cost_untile = g_cost_decode = g_cost_stage = g_cost_count = 0;
+    if (auto log_fn = tex_prep_hooks().log_stats) log_fn(frames);
 }
 
 void upload_texture(VkCommandBuffer cb, const Texture& t, GpuImage& img, uint64_t lo, uint64_t hi) {
@@ -474,12 +476,56 @@ void upload_texture(VkCommandBuffer cb, const Texture& t, GpuImage& img, uint64_
         return;
     }
     const bool volume = img.view_type == VK_IMAGE_VIEW_TYPE_3D;
-    const uint64_t untile_t0 = plat::monotonic_ns();
-    auto levels = volume ? deswizzle_volume(backing, t.storage_size, img.width, img.height, img.depth, img.levels,
-                                            bw, bh, bytes, linear, t.block_height_gobs, t.block_depth_gobs, t.row_alignment_gobs)
-                         : deswizzle_texture(backing, t.storage_size, img.width, img.height, layers, img.levels,
-                                             bw, bh, bytes, linear, t.block_height_gobs, t.row_alignment_gobs);
-    g_cost_untile += plat::monotonic_ns() - untile_t0;
+    const bool want_prep_rgba = astc_decoded(t.format) && !img.astc_bc7;
+    TexPrepResult prepped;
+    bool prep_hit = false;
+    if (auto take_fn = tex_prep_hooks().take)
+        prep_hit = take_fn(t, backing, img.width, img.height, img.depth, img.levels, layers, volume, want_prep_rgba,
+                           prepped);
+    std::vector<LinearLevel> levels;
+    if (prep_hit) {
+        if (tex_prep_check_mode()) {
+            std::vector<uint8_t> ref_linear;
+            auto ref_levels = volume ? deswizzle_volume(backing, t.storage_size, img.width, img.height, img.depth,
+                                                        img.levels, bw, bh, bytes, ref_linear, t.block_height_gobs,
+                                                        t.block_depth_gobs, t.row_alignment_gobs)
+                                     : deswizzle_texture(backing, t.storage_size, img.width, img.height, layers,
+                                                         img.levels, bw, bh, bytes, ref_linear, t.block_height_gobs,
+                                                         t.row_alignment_gobs);
+            bool ok = ref_linear == prepped.linear && ref_levels.size() == prepped.levels.size();
+            if (ok && prepped.has_rgba) {
+                std::vector<uint8_t> ref_rgba(prepped.rgba.size(), 0);
+                for (size_t k = 0; k < ref_levels.size(); ++k)
+                    astc_decode_image(ref_linear.data() + ref_levels[k].offset, ref_levels[k].width,
+                                      ref_levels[k].height, volume ? ref_levels[k].depth : layers, bw, bh,
+                                      t.format >= 0x87, ref_rgba.data() + prepped.rgba_levels[k].offset);
+                ok = (ref_rgba == prepped.rgba);
+            }
+            static std::atomic<uint64_t> checked{0}, mismatches{0};
+            const uint64_t n = checked.fetch_add(1) + 1;
+            if (!ok) {
+                if (mismatches.fetch_add(1) < 20)
+                    log("nvn/texprep: CHECK FAILED: %ux%u format %#x (rgba=%d)", img.width, img.height, t.format,
+                        int(prepped.has_rgba));
+                prep_hit = false;
+            } else if ((n & (n - 1)) == 0) {
+                log("nvn/texprep: check: %llu prepped textures compared, %llu differed", (unsigned long long)n,
+                    (unsigned long long)mismatches.load());
+            }
+        }
+    }
+    if (prep_hit) {
+        linear.swap(prepped.linear);
+        levels.swap(prepped.levels);
+    } else {
+        const uint64_t untile_t0 = plat::monotonic_ns();
+        levels = volume ? deswizzle_volume(backing, t.storage_size, img.width, img.height, img.depth, img.levels,
+                                           bw, bh, bytes, linear, t.block_height_gobs, t.block_depth_gobs,
+                                           t.row_alignment_gobs)
+                        : deswizzle_texture(backing, t.storage_size, img.width, img.height, layers, img.levels,
+                                            bw, bh, bytes, linear, t.block_height_gobs, t.row_alignment_gobs);
+        g_cost_untile += plat::monotonic_ns() - untile_t0;
+    }
     if (levels.empty()) {
         // Bisection: the layout the tiler wants against the bytes the game allocated. A tight allocation that comes
         // out smaller than the tiled layout means the block-height or pitch derivation disagrees with NVN, and the
@@ -573,11 +619,20 @@ void upload_texture(VkCommandBuffer cb, const Texture& t, GpuImage& img, uint64_
     if (astc_decoded(t.format)) {  // RGBA8 texels from here on
         // Fill the BC7 cache in the background for the next time this texture's image is made (nvn_astc_bc7.cpp).
         if (astc_bc7_on() && !volume) astc_bc7_queue(astc_bc7_key(t), linear, levels, layers, bw, bh, t.format >= 0x87);
-        size_t decoded_size = 0;
-        const uint64_t decode_t0 = plat::monotonic_ns();
-        u = decode_astc(t.format, linear, levels, layers, bw, bh, volume, decoded_size);
-        g_cost_decode += plat::monotonic_ns() - decode_t0;
-        staged = decoded_size;
+        if (prep_hit && prepped.has_rgba) {
+            staged = prepped.rgba.size();
+            const uint64_t stage_t0 = plat::monotonic_ns();
+            u = texture_stage(staged);
+            std::memcpy(u.ptr, prepped.rgba.data(), staged);
+            g_cost_stage += plat::monotonic_ns() - stage_t0;
+            levels.swap(prepped.rgba_levels);
+        } else {
+            size_t decoded_size = 0;
+            const uint64_t decode_t0 = plat::monotonic_ns();
+            u = decode_astc(t.format, linear, levels, layers, bw, bh, volume, decoded_size);
+            g_cost_decode += plat::monotonic_ns() - decode_t0;
+            staged = decoded_size;
+        }
         bw = bh = 1, bytes = host_bytes = 4;
     } else {
         // Widened, every offset in the linear buffer doubles.
