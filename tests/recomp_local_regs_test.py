@@ -118,6 +118,7 @@ def main():
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <nx/cpu.h>
 #define NX_RESTRICT __restrict
