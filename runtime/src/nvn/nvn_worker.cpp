@@ -55,6 +55,7 @@ bool enabled() {
 
 void run() {
     plat::set_thread_name("nvn replay");
+    plat::perf_hint_thread();  // join Android ADPF session and keep replay off efficiency cores
     for (;;) {
         std::pair<uint64_t, std::function<void()>> job;
         const uint64_t t_ready = plat::monotonic_ns();

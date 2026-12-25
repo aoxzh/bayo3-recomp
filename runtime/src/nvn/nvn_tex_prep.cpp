@@ -194,7 +194,8 @@ void ensure_threads_locked(Pool& p) {
 void submit_from_texture(const Texture& t) {
     if (!prep_enabled() || !t.memory || t.stride || t.samples > 1) return;
     if (t.storage_size < 4096 || t.storage_size > (16ull << 20)) return;
-    if (t.flags & 0x20u) return;  // linear flag
+    // Skip linear textures (0x20) and compressible render targets (0x08, cleared rather than uploaded in ensure_contents).
+    if (t.flags & 0x28u) return;
     if (format_aspect(t.format) != 0) return;  // color textures only
     uint32_t bw = 1, bh = 1, bytes = 0;
     format_block(t.format, bw, bh, bytes);
@@ -205,7 +206,9 @@ void submit_from_texture(const Texture& t) {
     const uint32_t depth = std::max(1u, t.depth);
     const uint32_t levels = std::max(1u, t.levels);
     const uint32_t layers = volume ? 1u : depth;
-    const bool decode_astc = astc_decoded(t.format) && !astc_bc7_on();
+    // On non-ASTC GPUs with BC7 caching enabled, the first encounter (before the BC7 disk cache has this key)
+    // still decodes ASTC -> RGBA8 on upload; pre-decode it on the worker thread so the render thread does not stall.
+    const bool decode_astc = astc_decoded(t.format) && (!astc_bc7_on() || volume || !astc_bc7_cached(astc_bc7_key(t)));
     tex_prep_submit_raw(t, width, height, depth, levels, layers, volume, bw, bh, bytes, decode_astc);
 }
 
@@ -232,13 +235,16 @@ void tex_prep_submit_raw(const Texture& t, uint32_t width, uint32_t height, uint
                          uint32_t layers, bool volume, uint32_t bw, uint32_t bh, uint32_t bytes, bool decode_astc) {
     if (!prep_enabled() || !t.memory || !t.storage_size) return;
     Pool& p = pool();
+    const uint64_t reserved = t.storage_size;
     {
         std::lock_guard lk(p.lock);
-        evict_locked(p, t.storage_size);
-        if (p.queued_bytes + p.ready_bytes + t.storage_size > cap_bytes()) {
+        evict_locked(p, reserved);
+        if (p.queued_bytes + p.ready_bytes + reserved > cap_bytes()) {
             p.dropped++;
             return;
         }
+        // Reserve queued_bytes while holding the lock so concurrent TextureInitialize calls cannot overshoot cap_bytes.
+        p.queued_bytes += reserved;
     }
     Job job;
     job.key = PrepKey{t.memory, t.storage_size, t.format, width, height, depth, levels, layers,
@@ -247,12 +253,11 @@ void tex_prep_submit_raw(const Texture& t, uint32_t width, uint32_t height, uint
     job.bh = bh;
     job.bytes = bytes;
     job.decode_astc = decode_astc;
-    job.snapshot.resize(size_t(t.storage_size));
-    std::memcpy(job.snapshot.data(), reinterpret_cast<const void*>(t.memory), size_t(t.storage_size));
+    job.snapshot.resize(size_t(reserved));
+    std::memcpy(job.snapshot.data(), reinterpret_cast<const void*>(t.memory), size_t(reserved));
 
     std::lock_guard lk(p.lock);
     ensure_threads_locked(p);
-    p.queued_bytes += job.snapshot.size();
     p.submitted++;
     p.jobs.push_back(std::move(job));
     p.wake.notify_one();

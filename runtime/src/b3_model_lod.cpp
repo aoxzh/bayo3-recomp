@@ -14,13 +14,15 @@ namespace nx::b3 {
 
 void model_lod_after(uint64_t mesh, uint64_t out, int32_t limit) {
     if (!plat::model_lod() || !mesh || !out) return;
-    int32_t last, level;
+    int32_t last, lode, level;
     std::memcpy(&last, reinterpret_cast<const void*>(std::uintptr_t(mesh + 0x14)), sizeof(last));
+    std::memcpy(&lode, reinterpret_cast<const void*>(std::uintptr_t(mesh + 0x1c)), sizeof(lode));
     std::memcpy(&level, reinterpret_cast<const void*>(std::uintptr_t(out)), sizeof(level));
     const int32_t levels = limit < last ? limit : last;  // the last level this call could pick
     // A coarser level, or hidden past the last distance of a mesh that has more than one level: the finest instead.
     // Meshes with a single level keep their own distance cut, as the Switch "Increased LOD" mod does.
-    if (level > 0 || (level == -1 && levels > 0)) {
+    // In cutscenes the game picks LODE (stored at mesh + 0x1c, level 5, finer than LOD0): keep it (Witch-Time #443).
+    if ((level > 0 && level != lode) || (level == -1 && levels > 0)) {
         const int32_t finest = 0;
         std::memcpy(reinterpret_cast<void*>(std::uintptr_t(out)), &finest, sizeof(finest));
         static std::atomic<uint64_t> raised{0};

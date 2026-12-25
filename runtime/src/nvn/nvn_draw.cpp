@@ -195,28 +195,56 @@ struct Bound {
     VkPipeline pipeline = VK_NULL_HANDLE;
     uint32_t vertex_set = 0;  // bit s: binding s holds vertex[s]
     Upload vertex[16];
-    bool has_index = false, has_dynamic = false;
+    bool has_index = false, has_dynamic = false, has_ext_dyn = false;
     Upload index;
     VkIndexType index_type = VK_INDEX_TYPE_UINT16;
     VkViewport viewport{};
     VkRect2D scissor{};
     float blend[4] = {};
     uint32_t raster[13] = {};  // stencil/masks, depth bias, depth-bounds enable and interval
+    // Shadow of set_extended_dynamic() inputs (cull/front and EDS3 blend/mask state).
+    uint32_t ext_cull = 0, ext_front = 0, ext_window_origin = 0, ext_color_count = 0, ext_ufloat = 0;
+    ColorStateInfo ext_color{};
+    ChannelMaskInfo ext_mask{};
+    BlendTarget ext_blend[8]{};
 } g_bound;
 uint64_t g_state_set = 0, g_state_kept = 0;  // state commands recorded and left out, for the log
 
 template <typename T>
 bool same_bytes(const T& a, const T& b) { return std::memcmp(&a, &b, sizeof(T)) == 0; }
 
-void bind_vertex(VkCommandBuffer cb, uint32_t binding, const Upload& u) {
-    Upload& now = g_bound.vertex[binding];
-    if ((g_bound.vertex_set >> binding & 1) && now.buffer == u.buffer && now.offset == u.offset) {
-        g_state_kept++;
-        return;
+void bind_vertices(VkCommandBuffer cb, uint32_t used_mask, const Upload* vertex, const Upload& zero) {
+    // Batch contiguous changed vertex buffer slots (0..14 used + 15 zero stream) into one vkCmdBindVertexBuffers.
+    VkBuffer bufs[16];
+    VkDeviceSize offs[16];
+    uint32_t run_start = 0, run_len = 0;
+    auto flush = [&] {
+        if (run_len) {
+            p_vkCmdBindVertexBuffers(cb, run_start, run_len, bufs, offs);
+            run_len = 0;
+        }
+    };
+    for (uint32_t s = 0; s < 16; ++s) {
+        if (s < 15 && !(used_mask >> s & 1)) {
+            flush();
+            continue;
+        }
+        const Upload& u = s < 15 ? vertex[s] : zero;
+        Upload& now = g_bound.vertex[s];
+        if ((g_bound.vertex_set >> s & 1) && now.buffer == u.buffer && now.offset == u.offset) {
+            g_state_kept++;
+            flush();
+            continue;
+        }
+        if (!run_len) run_start = s;
+        bufs[run_len] = u.buffer;
+        offs[run_len] = u.offset;
+        run_len++;
+        now = u;
+        g_bound.vertex_set |= 1u << s;
+        g_state_set++;
     }
-    VkDeviceSize off = u.offset;
-    p_vkCmdBindVertexBuffers(cb, binding, 1, &u.buffer, &off);
-    now = u, g_bound.vertex_set |= 1u << binding, g_state_set++;
+    flush();
 }
 
 // Viewport, scissor, blend constants and the rasterizer's dynamic state (every pipeline declares them dynamic).
@@ -426,7 +454,7 @@ void dispatch(VkCommandBuffer cb, const Cmd& c) {
     VkPipeline pipeline = compute_pipeline(cs, layout);  // kPKey (NX_REPLAY_PROF): a cache probe, once warmed
     if (!pipeline) return;
     { PhaseScope p(kPBegin); draw_end_rendering(cb, 2); }  // the open pass is flushed
-    { PhaseScope p(kPGather); gather_textures(stages); }
+    { PhaseScope p(kPGather); gather_textures(stages, layout); }
     { PhaseScope p(kPBuild); build_sets(cb, stages, layout); }
     { PhaseScope p(kPState); p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline); }
     { PhaseScope p(kPSets); bind_sets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout); }
@@ -537,7 +565,7 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
     }
     // Textures first: an upload or a layout change cannot happen inside the render pass.
     uint32_t gathered;
-    { PhaseScope p(kPGather); gathered = gather_textures(*shaders); }
+    { PhaseScope p(kPGather); gathered = gather_textures(*shaders, layout); }
     {   // NX_DUMP_DRAW_TEXTURES=<fs hash>@<draw>: the images the first such draw samples, snapshotted (frames/00000_c00000NN)
         static const char* env = std::getenv("NX_DUMP_DRAW_TEXTURES");
         static int done_count = 0;
@@ -815,11 +843,8 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
     }
 
     {
-        PhaseScope p(kPState);  // sixteen vertex streams and the four dynamic-state compares
-        // The vertex buffers resolved above, plus the zero stream (binding 15).
-        for (uint32_t s = 0; s < 15; s++)
-            if (in.used >> s & 1) bind_vertex(cb, s, in.vertex[s]);
-        bind_vertex(cb, 15, zero_stream());
+        PhaseScope p(kPState);  // sixteen vertex streams (batched contiguous binds) and the zero stream (binding 15)
+        bind_vertices(cb, in.used, in.vertex, zero_stream());
     }
 
     VkViewport vp{0, 0, float(g_pass_extent.width), float(g_pass_extent.height), 0, 1};
@@ -844,9 +869,38 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
     {
         PhaseScope p(kPState);  // set_dynamic: viewport, scissor, blend constants, raster (depth bias, stencil)
         set_dynamic(cb, vp, sc);
-        // Emit optional states for every draw: a prior pipeline may have made
-        // them static, or this may be a new command buffer.
-        set_extended_dynamic(cb, key);
+        // Shadow extended dynamic states on this command buffer (cull/front and EDS3 blend/mask):
+        // g_bound resets on cb change, masked clear, or NX_DRAW_SLOW.
+        if (vk_extended_dynamic() || vk_extended_dynamic_blend()) {
+            const uint32_t nc = std::min(key.color_count, 8u);
+            bool same = g_bound.has_ext_dyn &&
+                        (!vk_extended_dynamic() ||
+                         (g_bound.ext_cull == key.polygon.cull && g_bound.ext_front == key.polygon.front &&
+                          g_bound.ext_window_origin == key.window_origin));
+            if (same && vk_extended_dynamic_blend()) {
+                same = g_bound.ext_color_count == nc && g_bound.ext_ufloat == key.ufloat_colors;
+                for (uint32_t i = 0; same && i < nc; ++i) {
+                    same = g_bound.ext_color.blend_enable[i] == key.color.blend_enable[i] &&
+                           (g_bound.ext_mask.mask[i] & 0xF) == (key.mask.mask[i] & 0xF) &&
+                           (!key.color.blend_enable[i] || same_bytes(g_bound.ext_blend[i], key.blend[i]));
+                }
+            }
+            if (!same) {
+                set_extended_dynamic(cb, key);
+                g_bound.has_ext_dyn = true;
+                g_bound.ext_cull = key.polygon.cull;
+                g_bound.ext_front = key.polygon.front;
+                g_bound.ext_window_origin = key.window_origin;
+                g_bound.ext_color_count = nc;
+                g_bound.ext_ufloat = key.ufloat_colors;
+                g_bound.ext_color = key.color;
+                g_bound.ext_mask = key.mask;
+                for (uint32_t i = 0; i < nc; ++i) g_bound.ext_blend[i] = key.blend[i];
+                g_state_set++;
+            } else {
+                g_state_kept++;
+            }
+        }
     }
 
     if (!is_indirect) trace_skin(indexed, c, vs, fs);
@@ -1105,7 +1159,7 @@ VkExtent2D pass_extent() { return g_pass_extent; }
 void pass_begin(VkCommandBuffer cb, const Targets& t) { begin_rendering(cb, t); }
 // After a clear inside the pass (nvn_clears.cpp). A masked one is a fullscreen draw with its own pipeline, viewport
 // and scissor (nvn_mask_clear.cpp): the next draw sets everything again.
-void pass_mark_written(uint32_t bits) { g_pass_written |= bits, g_bound = Bound{}; }
+void pass_mark_written(uint32_t bits) { g_pass_written |= bits, g_bound = Bound{}, sets_forget_bound(); }
 
 bool replay::pass_wrote(const GpuImage* img) {
     if (!g_rendering || !img) return false;

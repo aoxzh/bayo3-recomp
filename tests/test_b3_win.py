@@ -205,6 +205,20 @@ def test_program1_added_after_setup():
         eq(ran, [], 'and once made, nothing again')
 
 
+def test_config_crlf_sha256():
+    """Issue #26: Windows git checkout with CRLF line endings in config/*.json must not fail SHA256 validation."""
+    import prepare_bayonetta3
+    src_cfg = ROOT / 'config' / 'bayonetta3-1.2.0.json'
+    src_ref = ROOT / 'config' / 'upstream-bayonetta3-1.2.0.json'
+    with tempfile.TemporaryDirectory() as tmp:
+        td = Path(tmp)
+        (td / 'bayonetta3-1.2.0.json').write_bytes(src_cfg.read_bytes().replace(b'\r\n', b'\n').replace(b'\n', b'\r\n'))
+        (td / 'upstream-bayonetta3-1.2.0.json').write_bytes(
+            src_ref.read_bytes().replace(b'\r\n', b'\n').replace(b'\n', b'\r\n'))
+        loaded = prepare_bayonetta3.load_config(td / 'bayonetta3-1.2.0.json')
+        eq(loaded['version'], '1.2.0', 'CRLF config + upstream archive still loads')
+
+
 def main():
     tests = [v for k, v in sorted(globals().items()) if k.startswith('test_') and callable(v)]
     for test in tests:

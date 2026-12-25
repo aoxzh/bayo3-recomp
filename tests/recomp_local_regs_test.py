@@ -103,6 +103,11 @@ def main():
     # Static checks on emitted code:
     assert "uint64_t rx0 = c.x[0]" in loc_f0, loc_f0
     assert "nx::V128 rv0 = c.v[0]" in loc_f0, loc_f0
+    assert "nx::Flags rfl{c.nf, c.zf, c.cf, c.vf};" in loc_f0, loc_f0
+    assert "nx::subs64(rfl," in loc_f0, loc_f0
+    assert "c.nf = rfl.nf; c.zf = rfl.zf; c.cf = rfl.cf; c.vf = rfl.vf;" in loc_f0, loc_f0
+    # fn1 never uses flags, so it must not declare rfl
+    assert "nx::Flags rfl" not in loc_f1, loc_f1
     # x2 is read-only in fn0, so it must NOT be flushed back to c.x[2]
     assert "c.x[2] = rx2;" not in loc_f0, loc_f0
     # x0 is written, so it MUST be flushed before bl and before ret

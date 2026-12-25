@@ -470,24 +470,111 @@ struct PipeBuild {
 
 std::unique_ptr<PipeBuild> prepare_graphics_pipeline(const PipelineKey& key, const ProgramLayout& layout);
 
-// Fragment-output libraries are immutable and retained for the device lifetime,
-// like the existing graphics pipeline cache. The lock covers creation so worker
-// threads never publish duplicate or partially-created handles. Once full,
-// additional libraries live only until their link attempt completes.
-struct OutputLibraries {
+// Cached GPL sub-libraries (vertex input interface, pre-rasterization + fragment shader pair, and fragment output
+// interface) are immutable and retained for the device lifetime, like the graphics pipeline cache. Splitting all three
+// lets pipelines that share shaders (varying only vertex layout, render-target formats, or blend state) link in
+// microseconds instead of recompiling shaders on every draw permutation.
+struct PipelineLibraryCache {
     std::mutex mutex;
     std::unordered_map<std::string, VkPipeline> entries;
 };
-OutputLibraries& output_libraries() {
-    static auto* libraries = new OutputLibraries;
-    return *libraries;
+PipelineLibraryCache& vi_libraries() {
+    static auto* c = new PipelineLibraryCache;
+    return *c;
+}
+PipelineLibraryCache& shader_libraries() {
+    static auto* c = new PipelineLibraryCache;
+    return *c;
+}
+PipelineLibraryCache& output_libraries() {
+    static auto* c = new PipelineLibraryCache;
+    return *c;
 }
 
-std::string output_library_key(const PipeBuild& b) {
+// AMD's Windows LLPC driver has an unoptimized GPL linking bug with derivatives (GPUOpen-Drivers/AMD-Gfx-Drivers#126,
+// Witch-Time #444): request link-time optimization there by default (NX_GPL_OPT=0 disables, NX_GPL_OPT=1 forces).
+bool gpl_link_optimize() {
+    static const bool on = [] {
+        if (const char* e = std::getenv("NX_GPL_OPT")) return e[0] == '1' && !e[1];
+#if defined(_WIN32)
+        return device_properties().vendorID == 0x1002;  // AMD Windows proprietary / LLPC
+#else
+        return false;
+#endif
+    }();
+    return on;
+}
+
+std::string vi_library_key(const PipeBuild& b, bool lto) {
+    std::string key;
+    auto add = [&key](const auto& value) { key.append(reinterpret_cast<const char*>(&value), sizeof value); };
+    add(lto);
+    add(b.ia.topology);
+    add(b.ia.primitiveRestartEnable);
+    const uint32_t na = uint32_t(b.attrs.size()), nb = uint32_t(b.binds.size()), nd = uint32_t(b.divisors.size());
+    add(na);
+    if (na) key.append(reinterpret_cast<const char*>(b.attrs.data()), na * sizeof(b.attrs[0]));
+    add(nb);
+    if (nb) key.append(reinterpret_cast<const char*>(b.binds.data()), nb * sizeof(b.binds[0]));
+    add(nd);
+    if (nd) key.append(reinterpret_cast<const char*>(b.divisors.data()), nd * sizeof(b.divisors[0]));
+    return key;
+}
+
+std::string shader_library_key(const PipeBuild& b, bool lto) {
+    std::string key;
+    auto add = [&key](const auto& value) { key.append(reinterpret_cast<const char*>(&value), sizeof value); };
+    add(lto);
+    add(b.ci.layout);
+    add(b.nstages);
+    for (uint32_t i = 0; i < b.nstages; ++i) {
+        add(b.stages[i].stage);
+        add(b.stages[i].module);
+        const bool has_spec = b.stages[i].pSpecializationInfo != nullptr;
+        add(has_spec);
+        if (has_spec) {
+            float v = 0.0f;
+            std::memcpy(&v, b.stages[i].pSpecializationInfo->pData, sizeof v);
+            add(v);
+        }
+    }
+    add(b.vp.viewportCount);
+    const bool has_clip = b.vp.pNext != nullptr;
+    add(has_clip);
+    if (has_clip) add(b.clip.negativeOneToOne);
+    add(b.rs.depthClampEnable);
+    add(b.rs.rasterizerDiscardEnable);
+    add(b.rs.polygonMode);
+    add(b.rs.cullMode);
+    add(b.rs.frontFace);
+    add(b.rs.depthBiasEnable);
+    add(b.rs.lineWidth);
+    add(b.ms.rasterizationSamples);
+    add(b.ms.sampleShadingEnable);
+    add(b.ms.minSampleShading);
+    add(b.ms.alphaToCoverageEnable);
+    add(b.ms.alphaToOneEnable);
+    add(b.ds.depthTestEnable);
+    add(b.ds.depthWriteEnable);
+    add(b.ds.depthCompareOp);
+    add(b.ds.depthBoundsTestEnable);
+    add(b.ds.stencilTestEnable);
+    add(b.ds.front);
+    add(b.ds.back);
+    add(b.dy.dynamicStateCount);
+    for (uint32_t i = 0; i < b.dy.dynamicStateCount; ++i) add(b.dyn[i]);
+    add(b.ri.viewMask);
+    add(b.ri.depthAttachmentFormat);
+    add(b.ri.stencilAttachmentFormat);
+    return key;
+}
+
+std::string output_library_key(const PipeBuild& b, bool lto) {
     std::string key;
     auto add = [&key](const auto& value) {
         key.append(reinterpret_cast<const char*>(&value), sizeof value);
     };
+    add(lto);
     add(b.ci.renderPass);
     add(b.ci.subpass);
     add(b.ms.rasterizationSamples);
@@ -509,10 +596,40 @@ std::string output_library_key(const PipeBuild& b) {
     return key;
 }
 
+VkPipeline get_or_create_library(PipelineLibraryCache& cache, const std::string& key, size_t max_entries,
+                                 VkPipelineCache vk_cache, const VkGraphicsPipelineCreateInfo& ci, bool& owned,
+                                 VkResult& out_res) {
+    owned = false;
+    out_res = VK_SUCCESS;
+    {
+        std::lock_guard lock(cache.mutex);
+        if (auto it = cache.entries.find(key); it != cache.entries.end()) return it->second;
+    }
+    // Compile outside the cache lock so concurrent worker threads do not serialize on driver shader compilation.
+    VkPipeline lib = VK_NULL_HANDLE;
+    out_res = p_vkCreateGraphicsPipelines(vk_device(), vk_cache, 1, &ci, nullptr, &lib);
+    if (out_res != VK_SUCCESS || !lib) {
+        if (lib) p_vkDestroyPipeline(vk_device(), lib, nullptr);
+        return VK_NULL_HANDLE;
+    }
+    std::lock_guard lock(cache.mutex);
+    if (auto it = cache.entries.find(key); it != cache.entries.end()) {
+        p_vkDestroyPipeline(vk_device(), lib, nullptr);
+        return it->second;
+    }
+    if (cache.entries.size() < max_entries) {
+        cache.entries.emplace(key, lib);
+    } else {
+        owned = true;
+    }
+    return lib;
+}
+
 void report_gpl_success() {
     static std::atomic<bool> reported{false};
     if (!reported.load(std::memory_order_relaxed) && !reported.exchange(true, std::memory_order_relaxed))
-        log("nvn/vk: GPL linked a graphics pipeline successfully");
+        log("nvn/vk: GPL linked a graphics pipeline successfully (3-part stage libraries%s)",
+            gpl_link_optimize() ? ", link-time optimization on" : "");
 }
 
 void report_gpl_fallback(const char* stage, VkResult result, bool has_result = true) {
@@ -533,71 +650,90 @@ VkPipeline compile_libraries(PipeBuild& b) {
         report_gpl_fallback("vkDestroyPipeline unavailable", VK_SUCCESS, false);
         return VK_NULL_HANDLE;
     }
-    VkGraphicsPipelineLibraryCreateInfoEXT output_part{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT};
-    output_part.flags = VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT;
-    output_part.pNext = b.ci.pNext;
-    VkGraphicsPipelineCreateInfo output{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
-    output.pNext = &output_part;
-    output.flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR;
-    output.pMultisampleState = &b.ms;
-    output.pColorBlendState = &b.cb;
-    output.pDynamicState = &b.dy;
-    VkPipeline out = VK_NULL_HANDLE;
-    VkResult output_result = VK_SUCCESS;
-    bool owned_output = false;
-    auto& cache = output_libraries();
-    {
-        std::lock_guard lock(cache.mutex);
-        const auto key = output_library_key(b);
-        auto found = cache.entries.find(key);
-        if (found != cache.entries.end()) {
-            out = found->second;
-        } else {
-            output_result = p_vkCreateGraphicsPipelines(vk_device(), b.cache, 1, &output, nullptr, &out);
-            if (output_result != VK_SUCCESS) {
-                if (out) p_vkDestroyPipeline(vk_device(), out, nullptr);
-                out = VK_NULL_HANDLE;
-            } else if (out && cache.entries.size() < 512) {
-                cache.entries.emplace(key, out);
-            } else if (out) {
-                owned_output = true;
-            }
-        }
-    }
-    if (!out) {
-        report_gpl_fallback("fragment output library", output_result);
+    const bool lto = gpl_link_optimize();
+    const VkPipelineCreateFlags lib_flags =
+        VK_PIPELINE_CREATE_LIBRARY_BIT_KHR |
+        (lto ? VK_PIPELINE_CREATE_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT : VkPipelineCreateFlags(0));
+
+    // 1. Vertex input interface library (vertex bindings/attributes/divisors + input assembly).
+    VkGraphicsPipelineLibraryCreateInfoEXT vi_part{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT};
+    vi_part.flags = VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT;
+    VkGraphicsPipelineCreateInfo vi_ci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+    vi_ci.pNext = &vi_part;
+    vi_ci.flags = lib_flags;
+    vi_ci.pVertexInputState = b.ci.pVertexInputState;
+    vi_ci.pInputAssemblyState = b.ci.pInputAssemblyState;
+    bool owned_vi = false;
+    VkResult res = VK_SUCCESS;
+    VkPipeline vi_lib =
+        get_or_create_library(vi_libraries(), vi_library_key(b, lto), 512, b.cache, vi_ci, owned_vi, res);
+    if (!vi_lib) {
+        report_gpl_fallback("vertex input library", res);
         return VK_NULL_HANDLE;
     }
 
+    // 2. Fragment output interface library (color formats + multisample + blend/mask).
+    VkGraphicsPipelineLibraryCreateInfoEXT output_part{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT};
+    output_part.flags = VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT;
+    output_part.pNext = b.ci.pNext;
+    VkGraphicsPipelineCreateInfo output_ci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+    output_ci.pNext = &output_part;
+    output_ci.flags = lib_flags;
+    output_ci.pMultisampleState = &b.ms;
+    output_ci.pColorBlendState = &b.cb;
+    output_ci.pDynamicState = &b.dy;
+    bool owned_output = false;
+    VkPipeline out_lib =
+        get_or_create_library(output_libraries(), output_library_key(b, lto), 512, b.cache, output_ci, owned_output, res);
+    if (!out_lib) {
+        if (owned_vi) p_vkDestroyPipeline(vk_device(), vi_lib, nullptr);
+        report_gpl_fallback("fragment output library", res);
+        return VK_NULL_HANDLE;
+    }
+
+    // 3. Pre-rasterization + fragment shader library (independent of vertex layout and color attachment formats).
+    VkPipelineRenderingCreateInfo shader_ri{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+    shader_ri.viewMask = b.ri.viewMask;
+    shader_ri.depthAttachmentFormat = b.ri.depthAttachmentFormat;
+    shader_ri.stencilAttachmentFormat = b.ri.stencilAttachmentFormat;
     VkGraphicsPipelineLibraryCreateInfoEXT shader_parts{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT};
-    shader_parts.flags = VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT |
-                         VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT |
+    shader_parts.flags = VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT |
                          VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT;
-    shader_parts.pNext = b.ci.pNext;
-    VkGraphicsPipelineCreateInfo shaders = b.ci;
-    shaders.pNext = &shader_parts;
-    shaders.flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR;
-    shaders.pColorBlendState = nullptr;
-    VkPipeline shader_library = VK_NULL_HANDLE;
-    VkResult result = p_vkCreateGraphicsPipelines(vk_device(), b.cache, 1, &shaders, nullptr, &shader_library);
+    shader_parts.pNext = &shader_ri;
+    VkGraphicsPipelineCreateInfo shader_ci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+    shader_ci.pNext = &shader_parts;
+    shader_ci.flags = lib_flags;
+    shader_ci.stageCount = b.ci.stageCount;
+    shader_ci.pStages = b.ci.pStages;
+    shader_ci.pViewportState = b.ci.pViewportState;
+    shader_ci.pRasterizationState = b.ci.pRasterizationState;
+    shader_ci.pMultisampleState = b.ci.pMultisampleState;
+    shader_ci.pDepthStencilState = b.ci.pDepthStencilState;
+    shader_ci.pDynamicState = b.ci.pDynamicState;
+    shader_ci.layout = b.ci.layout;
+    bool owned_shader = false;
+    VkPipeline shader_lib = get_or_create_library(shader_libraries(), shader_library_key(b, lto), 2048, b.cache,
+                                                  shader_ci, owned_shader, res);
     const char* stage = "shader library";
     VkPipeline linked = VK_NULL_HANDLE;
-    if (result == VK_SUCCESS && shader_library) {
-        const VkPipeline libraries[] = {shader_library, out};
+    if (shader_lib) {
+        const VkPipeline libraries[] = {vi_lib, shader_lib, out_lib};
         VkPipelineLibraryCreateInfoKHR parts{VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR};
-        parts.libraryCount = 2;
+        parts.libraryCount = 3;
         parts.pLibraries = libraries;
         VkGraphicsPipelineCreateInfo link{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
         link.pNext = &parts;
+        link.flags = lto ? VK_PIPELINE_CREATE_LINK_TIME_OPTIMIZATION_BIT_EXT : VkPipelineCreateFlags(0);
         link.layout = b.ci.layout;
         stage = "pipeline link";
-        result = p_vkCreateGraphicsPipelines(vk_device(), b.cache, 1, &link, nullptr, &linked);
+        res = p_vkCreateGraphicsPipelines(vk_device(), b.cache, 1, &link, nullptr, &linked);
     }
-    if (shader_library) p_vkDestroyPipeline(vk_device(), shader_library, nullptr);
-    if (owned_output) p_vkDestroyPipeline(vk_device(), out, nullptr);
-    if (result != VK_SUCCESS || !linked) {
+    if (owned_shader && shader_lib) p_vkDestroyPipeline(vk_device(), shader_lib, nullptr);
+    if (owned_output) p_vkDestroyPipeline(vk_device(), out_lib, nullptr);
+    if (owned_vi) p_vkDestroyPipeline(vk_device(), vi_lib, nullptr);
+    if (res != VK_SUCCESS || !linked) {
         if (linked) p_vkDestroyPipeline(vk_device(), linked, nullptr);
-        report_gpl_fallback(stage, result);
+        report_gpl_fallback(stage, res);
         return VK_NULL_HANDLE;
     }
     report_gpl_success();
@@ -834,13 +970,26 @@ VkPipeline pipeline_for(const PipelineKey& canon, const ProgramLayout& layout, b
 }  // namespace
 
 VkPipeline graphics_pipeline(const PipelineKey& key, const ProgramLayout& layout) {
-    // By the key's bytes, as before, but hashed (nvn_pipeline.h) instead of a ~700-byte std::string built and
-    // compared down a tree per draw; and the last entry first: consecutive draws mostly share their state.
+    // By the key's bytes, hashed in an unordered_map, with a fast direct-mapped 256-entry L1 table ahead of it:
+    // consecutive and alternating draws hit L1 without hashing all ~700 bytes of PipelineKey (entries are never erased).
     static std::unordered_map<PKey, VkPipeline, ByteKeyHash> cache;
-    static const std::pair<const PKey, VkPipeline>* last = nullptr;  // entries are never erased
+    static const std::pair<const PKey, VkPipeline>* last = nullptr;
     if (last && std::memcmp(&key, last->first.b, sizeof key) == 0) return last->second;
+    static const std::pair<const PKey, VkPipeline>* l1[256] = {};
+    const uint64_t h1 = ((reinterpret_cast<uintptr_t>(key.vs) >> 4) * 0x9E3779B97F4A7C15ull) ^
+                        ((reinterpret_cast<uintptr_t>(key.fs) >> 4) * 0xBF58476D1CE4E5B9ull) ^
+                        (uint64_t(key.topology) << 24) ^ (uint64_t(key.color_count) << 16) ^
+                        (uint64_t(key.depth_format) << 8) ^ uint64_t(key.color_formats[0]);
+    const size_t slot = size_t((h1 ^ (h1 >> 32)) >> 24) & 255u;
+    if (const auto* hit = l1[slot]; hit && std::memcmp(&key, hit->first.b, sizeof key) == 0) {
+        last = hit;
+        return hit->second;
+    }
     PKey k = bytes_of(key);
-    if (auto it = cache.find(k); it != cache.end()) return (last = &*it)->second;
+    if (auto it = cache.find(k); it != cache.end()) {
+        l1[slot] = last = &*it;
+        return it->second;
+    }
 
     // A new raw key. The same Vulkan pipeline may already exist under another raw key that differs only in state
     // Vulkan ignores (see canonical_key): look it up by its canonical key before compiling.
@@ -869,7 +1018,7 @@ VkPipeline graphics_pipeline(const PipelineKey& key, const ProgramLayout& layout
         note_pipeline_skipped();
         return VK_NULL_HANDLE;  // not remembered: asked again by the next draw
     }
-    return (last = &*cache.emplace(k, p).first)->second;
+    return (l1[slot] = last = &*cache.emplace(k, p).first)->second;
 }
 
 // Once per submit (replay thread): collect finished compiles, and start the pipelines of earlier sessions

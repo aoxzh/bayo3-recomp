@@ -325,7 +325,12 @@ void BufferGetMemoryOffset(CPU& c) {
 }
 
 void BufferFlushMappedRange(CPU&) {}
-void BufferInvalidateMappedRange(CPU&) {}
+// The CPU is about to read what a GPU compute/copy pass wrote into this buffer (Witch-Time #440: world-transition
+// particles read back via nvnBufferInvalidateMappedRange). Wait for queued submits and compute write-backs.
+void BufferInvalidateMappedRange(CPU& c) {
+    if (!c.x[2]) return;
+    MemoryPoolInvalidateMappedRange(c);
+}
 
 // ---- textures ---------------------------------------------------------------------------------------------------
 

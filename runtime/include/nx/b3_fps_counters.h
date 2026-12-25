@@ -5,6 +5,10 @@
 
 #include <cstdint>
 
+namespace nx {
+struct CPU;
+}
+
 namespace nx::b3 {
 
 // Bayonetta 3 counts many windows in logic steps: one a frame, made for 60 frames a second. Above 60 Hz the
@@ -22,6 +26,11 @@ float fps_fs(uint64_t key, uint64_t field);
 
 // Called once per game clock update (b3_scene_clock.cpp) with the step the frame will run with, in 60 Hz frames.
 void fps_counters_publish(float step, bool enabled);
+
+// Ridden Phantasmaraneae jump & wall-jump fixes above 60 fps (Witch-Time #453, commits 91d47f0 & cce4615).
+bool jump_may_land(float* air, uint64_t* last, uint64_t now, float step);
+bool try_on_ground(nx::CPU& c);
+void wall_held(uint64_t& hit, uint64_t obj);
 
 // Test hook: forget every counter and update.
 void fps_counters_reset();

@@ -1,10 +1,31 @@
-// Performance hints (docs/archive/nvn/ANDROID-PORT.md A5, DEBUG-2.md #84): on Android the threads that make a frame (the
-// game's render thread, which also replays NVN, and the presenting one) join an ADPF session (APerformanceHint,
-// Android 13+) with a 16.7 ms target, and each frame's duration is reported. The system then raises the big cores'
-// clocks when a frame runs late instead of guessing from load, which on phones keeps a steady 60 fps cooler and faster
-// than the default governor. The API is looked up with dlsym, so older Android versions just go without.
-// NX_ADPF=0: off. Other platforms: nothing.
+// Performance hints (docs/archive/nvn/ANDROID-PORT.md A5, DEBUG-2.md #84):
+// - On Android the threads that make a frame (guest submit/present and the NVN replay worker) join an ADPF session
+//   (APerformanceHint, Android 13+) with a 16.7 ms target and report each frame's duration.
+// - On heterogeneous CPUs (Android big/little ARM cores, Linux big/little, Windows hybrid P/E cores), frame-critical
+//   threads are also steered off the slowest efficiency-core class (NX_PCORES=0 leaves placement to the OS; inspired
+//   by Witch-Time's display_perf_thread).
+// NX_ADPF=0 disables ADPF; NX_PCORES=0 disables performance-core placement.
 #include "platform.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <mutex>
+#include <vector>
+
+#include <nx/runtime.h>
+
+#if defined(__linux__) || defined(__ANDROID__)
+#include <sched.h>
+#endif
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 #if defined(__ANDROID__)
 #include <dlfcn.h>
@@ -14,16 +35,139 @@
 
 #include <cerrno>
 #include <unistd.h>
-
-#include <algorithm>
-#include <cstdlib>
-#include <mutex>
-#include <vector>
-
-#include <nx/runtime.h>
 #endif
 
 namespace nx::plat {
+
+namespace {
+
+bool pcores_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("NX_PCORES");
+        return !(e && e[0] == '0' && !e[1]);
+    }();
+    return on;
+}
+
+#if defined(__linux__) || defined(__ANDROID__)
+struct PerfCoreSet {
+    cpu_set_t set{};
+    int count = 0;
+};
+
+const PerfCoreSet& perf_core_set() {
+    static const PerfCoreSet s = [] {
+        PerfCoreSet out;
+        CPU_ZERO(&out.set);
+        if (!pcores_enabled()) return out;
+        long cap[CPU_SETSIZE] = {};
+        long lo = -1;
+        int ncpu = 0;
+        for (int i = 0; i < CPU_SETSIZE; ++i) {
+            char path[96];
+            std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpu_capacity", i);
+            FILE* f = std::fopen(path, "r");
+            if (!f) {
+                std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", i);
+                f = std::fopen(path, "r");
+            }
+            if (!f) {
+                if (i >= 8) break;
+                continue;
+            }
+            long v = 0;
+            if (std::fscanf(f, "%ld", &v) == 1 && v > 0) {
+                cap[i] = v;
+                ncpu++;
+                if (lo < 0 || v < lo) lo = v;
+            }
+            std::fclose(f);
+        }
+        int nfast = 0;
+        for (int i = 0; i < CPU_SETSIZE; ++i) {
+            if (cap[i] > lo) {
+                CPU_SET(i, &out.set);
+                nfast++;
+            }
+        }
+        if (nfast > 0 && nfast < ncpu) {
+            out.count = nfast;
+            log("perf: CPU placement: %d of %d cores above slowest class (NX_PCORES=0 to disable)", nfast, ncpu);
+        }
+        return out;
+    }();
+    return s;
+}
+
+void pin_perf_cores() {
+    const PerfCoreSet& s = perf_core_set();
+    if (s.count > 0) sched_setaffinity(0, sizeof s.set, &s.set);
+}
+#elif defined(_WIN32)
+struct PerfCpuSets {
+    std::vector<ULONG> ids;
+};
+
+const PerfCpuSets& perf_cpu_sets() {
+    static const PerfCpuSets s = [] {
+        PerfCpuSets out;
+        if (!pcores_enabled()) return out;
+        HMODULE k32 = GetModuleHandleA("kernel32.dll");
+        if (!k32) return out;
+        using GetCpuSetsFn = BOOL(WINAPI*)(PSYSTEM_CPU_SET_INFORMATION, ULONG, PULONG, HANDLE, ULONG);
+        auto get_sets = reinterpret_cast<GetCpuSetsFn>(GetProcAddress(k32, "GetSystemCpuSetInformation"));
+        if (!get_sets) return out;
+        ULONG len = 0;
+        get_sets(nullptr, 0, &len, GetCurrentProcess(), 0);
+        if (!len) return out;
+        std::vector<uint8_t> buf(len);
+        if (!get_sets(reinterpret_cast<PSYSTEM_CPU_SET_INFORMATION>(buf.data()), len, &len, GetCurrentProcess(), 0))
+            return out;
+        BYTE min_eff = 255, max_eff = 0;
+        size_t total = 0;
+        for (ULONG off = 0; off < len;) {
+            auto* info = reinterpret_cast<PSYSTEM_CPU_SET_INFORMATION>(buf.data() + off);
+            if (!info->Size) break;
+            if (info->Type == CpuSetInformation) {
+                BYTE eff = info->CpuSet.EfficiencyClass;
+                min_eff = std::min(min_eff, eff);
+                max_eff = std::max(max_eff, eff);
+                total++;
+            }
+            off += info->Size;
+        }
+        if (max_eff > min_eff) {
+            for (ULONG off = 0; off < len;) {
+                auto* info = reinterpret_cast<PSYSTEM_CPU_SET_INFORMATION>(buf.data() + off);
+                if (!info->Size) break;
+                if (info->Type == CpuSetInformation && info->CpuSet.EfficiencyClass > min_eff)
+                    out.ids.push_back(info->CpuSet.Id);
+                off += info->Size;
+            }
+            if (!out.ids.empty() && out.ids.size() < total)
+                log("perf: CPU placement: %zu of %zu logical CPUs above lowest efficiency class (NX_PCORES=0 to disable)",
+                    out.ids.size(), total);
+            else
+                out.ids.clear();
+        }
+        return out;
+    }();
+    return s;
+}
+
+void pin_perf_cores() {
+    const PerfCpuSets& s = perf_cpu_sets();
+    if (s.ids.empty()) return;
+    using SetThreadCpuSetsFn = BOOL(WINAPI*)(HANDLE, const ULONG*, ULONG);
+    static auto set_fn = reinterpret_cast<SetThreadCpuSetsFn>(
+        GetProcAddress(GetModuleHandleA("kernel32.dll"), "SetThreadSelectedCpuSets"));
+    if (set_fn) set_fn(GetCurrentThread(), s.ids.data(), ULONG(s.ids.size()));
+}
+#else
+void pin_perf_cores() {}
+#endif
+
+}  // namespace
 
 #if defined(__ANDROID__)
 namespace {
@@ -94,10 +238,11 @@ void gpu_turbo() {
 }
 
 void perf_hint_thread() {
-    if (!api().ok) return;
     thread_local bool joined = false;
     if (joined) return;
     joined = true;
+    pin_perf_cores();
+    if (!api().ok) return;
     std::lock_guard lk(g_lock);
     int32_t tid = int32_t(syscall(SYS_gettid));
     if (g_tids.size() < 8 && std::find(g_tids.begin(), g_tids.end(), tid) == g_tids.end())
@@ -121,7 +266,12 @@ void perf_hint_frame(int64_t ns) {
 }
 #else
 void gpu_turbo() {}
-void perf_hint_thread() {}
+void perf_hint_thread() {
+    thread_local bool joined = false;
+    if (joined) return;
+    joined = true;
+    pin_perf_cores();
+}
 void perf_hint_frame(int64_t) {}
 #endif
 

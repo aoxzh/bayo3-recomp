@@ -5,6 +5,8 @@
 
 #if defined(__SSSE3__) && !defined(NX_TBL_SCALAR)
 #include <tmmintrin.h>
+#elif defined(__aarch64__) && !defined(NX_TBL_SCALAR)
+#include <arm_neon.h>
 #endif
 
 namespace nx {
@@ -45,6 +47,24 @@ NX_INLINE V128 neon_tbl(const V128& indices, const Tables&... tables) {
         (append(tables), ...);
     }
     std::memcpy(&result, &value, sizeof(result));
+    if constexpr (Lanes == 8) result.u64[1] = 0;
+#elif defined(__aarch64__) && !defined(NX_TBL_SCALAR)
+    const V128 table[] = {tables...};
+    const uint8x16_t idx = vld1q_u8(indices.u8);
+    uint8x16_t value;
+    if constexpr (sizeof...(Tables) == 1) {
+        value = vqtbl1q_u8(vld1q_u8(table[0].u8), idx);
+    } else if constexpr (sizeof...(Tables) == 2) {
+        uint8x16x2_t t = {{vld1q_u8(table[0].u8), vld1q_u8(table[1].u8)}};
+        value = vqtbl2q_u8(t, idx);
+    } else if constexpr (sizeof...(Tables) == 3) {
+        uint8x16x3_t t = {{vld1q_u8(table[0].u8), vld1q_u8(table[1].u8), vld1q_u8(table[2].u8)}};
+        value = vqtbl3q_u8(t, idx);
+    } else {
+        uint8x16x4_t t = {{vld1q_u8(table[0].u8), vld1q_u8(table[1].u8), vld1q_u8(table[2].u8), vld1q_u8(table[3].u8)}};
+        value = vqtbl4q_u8(t, idx);
+    }
+    vst1q_u8(result.u8, value);
     if constexpr (Lanes == 8) result.u64[1] = 0;
 #else
     const V128 table[] = {tables...};

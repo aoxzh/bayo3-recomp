@@ -72,9 +72,15 @@ absence of warranty. Consult the included license text for its full terms.
 `runtime/src/b3_model_lod.cpp`, its interface in `runtime/include/nx/b3_model_lod.h` and the `MODEL_LOD` entry
 of `recomp/b3_hooks.py` follow `h_model_lod` (issue 86) in
 [`runtime/game_shim_eh.c`](https://github.com/Zexyen/Witch-Time/blob/7e7af36250b6845eb8a5ebd20744a9858c8e9d28/runtime/game_shim_eh.c)
-at the same commit: after the mesh level picker at main+0xBD563C, a mesh with more than one level keeps level 0.
+at the same commit, plus the LODE preservation fix (issue 443, commit `41248b8`): after the mesh level picker at
+main+0xBD563C, a mesh with more than one level keeps level 0 while preserving cutscene LODE models (`mesh + 0x1c`).
 Here it is a post-call wrapper of the generated function, switched by `model_lod=highest` and live from the settings
 panel. It is marked `SPDX-License-Identifier: GPL-3.0-or-later`.
+
+`runtime/src/b3_fps_counters.cpp` (`jump_may_land`, `try_on_ground`, `wall_held`) and the `0x0009FE38` /
+`WALL_HOLD_SITES` entries of `recomp/b3_hooks.py` also adapt the >60 fps ridden Phantasmaraneae jump and wall-jump
+fixes (Witch Time issue 453, commits `91d47f0` and `cce4615`, `runtime/scene_step.h` and `runtime/game_shim_eh.c`).
+They are marked `SPDX-License-Identifier: GPL-3.0-or-later`.
 
 `runtime/src/b3_film_grain.cpp` and `runtime/include/nx/b3_film_grain.h` follow the film grain finding of
 `docs/STATUS.md` (issue 86) at Witch Time commit 58499b8cf87c4be83ff92fc8897bb8f7f5b3bb97: the grain is the scene

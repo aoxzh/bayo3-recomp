@@ -179,7 +179,7 @@ inline bool early_complete() {
     static const bool on = [] {
         const char* e = std::getenv("NX_EARLY_COMPLETE");
         if (e) return e[0] == '1' && !e[1];
-#if defined(__linux__) || defined(__ANDROID__)
+#if defined(__linux__) || defined(__ANDROID__) || defined(_WIN32)
         return true;
 #else
         return false;

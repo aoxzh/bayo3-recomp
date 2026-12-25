@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <unordered_map>
 
+#include "nvn_draw_state.h"
 #include "nvn_pipeline.h"
 
 namespace nx::nvn {
@@ -190,6 +191,7 @@ VkImageView stencil_view(VkCommandBuffer cb, GpuImage& img, VkImageLayout layout
     p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_pass.pipeline);
     p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_pass.layout, 0, 1, &w.set, 0, nullptr);
     p_vkCmdDispatch(cb, (img.width + 7) / 8, (img.height + 7) / 8, 1);
+    replay::sets_forget_bound();  // compute descriptor set binding was replaced on cb
     mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
     p_vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0,
                            nullptr, 0, nullptr);

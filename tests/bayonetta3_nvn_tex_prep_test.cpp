@@ -30,6 +30,8 @@ void format_block(uint32_t fmt, uint32_t& bw, uint32_t& bh, uint32_t& bytes) {
 uint32_t format_aspect(uint32_t) { return 0; }
 bool astc_decoded(uint32_t fmt) { return fmt == 0x79; }
 bool astc_bc7_on() { return false; }
+uint64_t astc_bc7_key(const Texture&) { return 0; }
+bool astc_bc7_cached(uint64_t) { return false; }
 }  // namespace nvn
 }  // namespace nx
 
@@ -106,6 +108,23 @@ int main() {
     astc_decode_image(aref_linear.data() + aref_levels[0].offset, aw, ah, 1, 4, 4, false,
                       aref_rgba.data() + aprep.rgba_levels[0].offset);
     assert(aprep.rgba == aref_rgba);
+
+    // 4. Compressible render targets (flags & 0x8) must be skipped by submit_from_texture.
+    tex_prep_register();
+    Texture rt{};
+    rt.memory = t.memory;
+    rt.storage_size = t.storage_size;
+    rt.format = t.format;
+    rt.width = t.width;
+    rt.height = t.height;
+    rt.depth = t.depth;
+    rt.levels = t.levels;
+    rt.target = t.target;
+    rt.flags = 0x8;
+    tex_prep_hooks().submit(rt);
+    tex_prep_wait_idle();
+    TexPrepResult rt_out;
+    assert(!tex_prep_take_raw(rt, guest.data(), w, h, 1, levels, layers, false, false, rt_out));
 
     tex_prep_reset_for_test();
     std::puts("bayonetta3_nvn_tex_prep_test: OK");

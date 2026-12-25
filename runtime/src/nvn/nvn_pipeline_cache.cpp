@@ -10,7 +10,9 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <filesystem>
 #include <mutex>
+#include <system_error>
 #include <thread>
 #include <unordered_set>
 
@@ -61,8 +63,17 @@ void write_cache_file(const std::string& path, const std::vector<uint8_t>& data)
     if (FILE* f = plat::fopen_utf8(tmp, "wb")) {
         bool ok = std::fwrite(data.data(), 1, data.size(), f) == data.size();
         ok = std::fclose(f) == 0 && ok;
-        std::remove(path.c_str());
-        if (ok && std::rename(tmp.c_str(), path.c_str()) == 0) g_saved_size.store(data.size());
+        std::error_code ec;
+        const auto dst_p = std::filesystem::u8path(path);
+        const auto tmp_p = std::filesystem::u8path(tmp);
+        if (ok) {
+            std::filesystem::remove(dst_p, ec);
+            ec.clear();
+            std::filesystem::rename(tmp_p, dst_p, ec);
+            if (!ec) g_saved_size.store(data.size());
+        } else {
+            std::filesystem::remove(tmp_p, ec);
+        }
     }
     const uint64_t ms = (plat::monotonic_ns() - t0) / 1'000'000;
     if (ms > 20)  // off the frame thread; the line says why a scene transition felt long

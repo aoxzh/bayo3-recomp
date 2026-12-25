@@ -1,0 +1,3 @@
+# Keep JSON configs and shell scripts on LF across Windows checkouts (issue #26: CRLF breaks config SHA256 checks).
+*.json text eol=lf
+*.sh text eol=lf

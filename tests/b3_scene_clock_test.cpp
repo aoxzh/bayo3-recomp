@@ -2,6 +2,7 @@
 // Exercises the production post-original Witch Time scene-clock adaptation.
 #include "nx/b3_scene_clock.h"
 #include "nx/b3_fps_counters.h"
+#include "nx/cpu.h"
 
 #include <algorithm>
 #include <array>
@@ -14,6 +15,7 @@
 #include <random>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 // The helper's probe logs through the runtime; the test links the helper alone.
 namespace nx {
@@ -259,6 +261,60 @@ void fps_counter_rules() {
     assert(nx::b3::fps_fs(5, 6) == 1.0f && nx::b3::fps_cf(5, 7, 3.0f, -1) == 1 && nx::b3::fps_ci(5, 8, 3, 1, -1) == 1);
 }
 
+void spider_jump_rules() {
+    // Ridden spider jump & wall jump above 60 fps (Witch-Time #453).
+    // 1. jump_may_land: at 144 fps (step = 60/144 = 0.4167), blocks landing on updates 1 and 2, allows on update 3.
+    float air = 0.0f;
+    uint64_t last = 0;
+    const float s144 = 60.0f / 144.0f;
+    assert(!nx::b3::jump_may_land(&air, &last, 10, s144));
+    assert(!nx::b3::jump_may_land(&air, &last, 10, s144));  // second call same update does not advance air
+    assert(!nx::b3::jump_may_land(&air, &last, 11, s144));
+    assert(nx::b3::jump_may_land(&air, &last, 12, s144));
+    // At 60 fps (step = 1.0): allows landing on first frame in air.
+    air = 0.0f;
+    last = 0;
+    assert(nx::b3::jump_may_land(&air, &last, 20, 1.0f));
+    // Non-consecutive update starts a new jump.
+    assert(!nx::b3::jump_may_land(&air, &last, 30, 0.497f));
+    assert(nx::b3::jump_may_land(&air, &last, 31, 0.497f));  // 0.994 >= 0.95 (late 120 Hz limiter tick)
+
+    // 2. try_on_ground: only active above 60 Hz and only at the 4 spider jump call sites.
+    std::vector<uint8_t> obj(0x160e0, 0);
+    std::memcpy(obj.data() + 0x160d0, &s144, sizeof(s144));
+    nx::b3::fps_counters_reset();
+    nx::b3::fps_counters_publish(s144, false);  // <= 60 Hz: never intercepts
+    nx::CPU c{};
+    c.x[0] = reinterpret_cast<uintptr_t>(obj.data());
+    c.x[30] = NX_BASE + 0x00191D00ull;
+    assert(!nx::b3::try_on_ground(c));
+
+    nx::b3::fps_counters_publish(s144, true);  // > 60 Hz
+    c.x[30] = NX_BASE + 0x00123456ull;         // unrelated call site: untouched
+    assert(!nx::b3::try_on_ground(c));
+    c.x[30] = NX_BASE + 0x00191D00ull;         // state 264 jump: blocked on frames 1 & 2, allowed on frame 3
+    assert(nx::b3::try_on_ground(c) && c.x[0] == 0);
+    nx::b3::fps_counters_publish(s144, true);
+    c.x[0] = reinterpret_cast<uintptr_t>(obj.data());
+    c.x[30] = NX_BASE + 0x001986B0ull;         // state 268 wall jump
+    assert(nx::b3::try_on_ground(c) && c.x[0] == 0);
+    nx::b3::fps_counters_publish(s144, true);
+    c.x[0] = reinterpret_cast<uintptr_t>(obj.data());
+    assert(!nx::b3::try_on_ground(c));
+
+    // 3. wall_held: holds wall before step 3, releases at step 3+.
+    uint32_t step_id = 2;
+    std::memcpy(obj.data() + 0x145c, &step_id, sizeof(step_id));
+    uint64_t hit = 0;
+    nx::b3::wall_held(hit, reinterpret_cast<uintptr_t>(obj.data()));
+    assert(hit == 1);
+    step_id = 3;
+    std::memcpy(obj.data() + 0x145c, &step_id, sizeof(step_id));
+    hit = 0;
+    nx::b3::wall_held(hit, reinterpret_cast<uintptr_t>(obj.data()));
+    assert(hit == 0);
+}
+
 void disabled() {
     Clock c;
     for (int i = 0; i < 100; ++i) assert(c.update(frame_ms * 2, 3.0f) == 3.0f);
@@ -283,6 +339,7 @@ int main(int argc, char** argv) {
         assert(mode == "normal");
         measured_step_rules();
         fps_counter_rules();
+        spider_jump_rules();
         stable_and_repayment();
         low_rate_recovery();
         long_stall();

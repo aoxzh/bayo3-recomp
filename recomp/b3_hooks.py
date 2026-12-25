@@ -17,9 +17,16 @@ POST_HOOKS = {
                 'nx::b3::model_lod_after(mesh_, out_, limit_);', 'nx/b3_model_lod.h'),
 }
 FASTPATHS = {
+    0x0009FE38: 'try_on_ground',
     0x007E1FE4: 'try_quad_walk',
     0x00B382C0: 'try_morton_split',
 }
+# Ridden Phantasmaraneae wall-jump site above 60 fps (Witch-Time #453, commit cce4615):
+# (function, op address, allowed disasms, hit reg, obj reg).
+WALL_HOLD_SITES = (
+    (0x00198298, 0x00199128, ('mov w25, w0', 'orr w25, wzr, w0'), 0, 19),
+)
+WALL_HOLD_FUNCTIONS = frozenset(site[0] for site in WALL_HOLD_SITES)
 
 # Frame counters that count logic steps, made for 60 per second (runtime/src/b3_fps_counters.cpp turns their +/-1
 # into the 60 Hz frames due when the display runs above 60). The sites come from Witch Time's
@@ -88,7 +95,8 @@ FPS_SITES = (
     (0x007A231C, 0x007A2584, 'subs w8, w8, #1', 0x007A258C, 'dec', 19, 0x9C),
 )
 FPS_FUNCTIONS = frozenset(site[0] for site in FPS_SITES)
-ENTRIES = (*FASTPATHS, *POST_HOOKS, *sorted(FPS_FUNCTIONS))
+NO_LOCAL_FUNCTIONS = FPS_FUNCTIONS | WALL_HOLD_FUNCTIONS
+ENTRIES = (*FASTPATHS, *POST_HOOKS, *sorted(FPS_FUNCTIONS), *sorted(WALL_HOLD_FUNCTIONS))
 
 
 def signature(start):
@@ -145,6 +153,35 @@ def _counters(text, start):
     return '\n'.join(lines)
 
 
+def _wall_hold(text, start):
+    """Patch WALL_HOLD_SITES ops; works on both plain c.x[] and use_local (r0/r19) functions, repeat-safe."""
+    lines = text.split('\n')
+    prologue = []
+    at, address = {}, start
+    for k, line in enumerate(lines[1:], 1):
+        if line.startswith('}'):
+            break
+        if line.startswith('L_') or not line.startswith('    '):
+            continue
+        if ' // ' not in line:
+            prologue.append(line)
+            continue
+        at[address] = k
+        address += 4
+    pro = '\n'.join(prologue)
+    for fn, op, disasms, hit_r, obj_r in WALL_HOLD_SITES:
+        if fn != start:
+            continue
+        k = at.get(op)
+        if k is None or not any(lines[k].endswith('// ' + d) for d in disasms):
+            raise ValueError(f'Wall-hold op {op:#x} is not {disasms} in main_{start:08X}')
+        if 'nx::b3::wall_held(' not in lines[k]:
+            hit = f'r{hit_r}' if f'r{hit_r} = c.x[{hit_r}]' in pro else f'c.x[{hit_r}]'
+            obj = f'r{obj_r}' if f'r{obj_r} = c.x[{obj_r}]' in pro else f'c.x[{obj_r}]'
+            lines[k] = '    ' + f'nx::b3::wall_held({hit}, {obj}); ' + lines[k][4:]
+    return '\n'.join(lines)
+
+
 def apply(text, name, start, source_sha256):
     """Wrap one emitted function, keeping its original body as the fallback."""
     if name != 'main' or source_sha256 != MAIN_SHA256 or start not in ENTRIES:
@@ -154,6 +191,8 @@ def apply(text, name, start, source_sha256):
         raise ValueError(f'Unexpected generated function shape at {start:#x}')
     if start in FPS_FUNCTIONS:
         return _counters(text, start)
+    if start in WALL_HOLD_FUNCTIONS:
+        return _wall_hold(text, start)
     if start in FASTPATHS:
         statement = f'    if (nx::b3::{FASTPATHS[start]}(c)) return;\n'
         # Also makes a targeted refresh safe to repeat.
@@ -175,6 +214,7 @@ def includes(body):
     for _, call, header in POST_HOOKS.values():
         if call.split('(')[0] + '(' in body:
             headers.append(f'#include <{header}>\n')
-    if 'nx::b3::fps_' in body:
+    if ('nx::b3::fps_' in body or 'nx::b3::try_on_ground(' in body
+            or 'nx::b3::wall_held(' in body):
         headers.append('#include <nx/b3_fps_counters.h>\n')
     return ''.join(headers)

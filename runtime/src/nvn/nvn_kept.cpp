@@ -352,12 +352,13 @@ bool kept_upload(const uint8_t* p, uint64_t size, uint64_t padded, Upload& out) 
 
 void kept_cpu_write(const uint8_t* p, uint64_t size) {
     if (g_by_addr.empty() || !p || !size) return;
-    const uint64_t a = reinterpret_cast<uint64_t>(p), end = a + size;
+    const uint64_t a = reinterpret_cast<uint64_t>(p);
+    const uint64_t end = size > UINT64_MAX - a ? UINT64_MAX : a + size;
     for (auto it = g_by_addr.lower_bound(end); it != g_by_addr.begin();) {
         --it;
-        if (it->first + g_max_size <= a) break;
+        if (a >= it->first && a - it->first >= g_max_size) break;
         Entry& e = *it->second;
-        if (e.addr < end && a < e.addr + e.size) {
+        if (e.addr < end && (a < e.addr || a - e.addr < e.size)) {
             if (e.state == kKept) drop(e), g_st.dropped_written++;
             e.dirty = true;
             e.checked = 0;  // asked again at its next use, in this submit too

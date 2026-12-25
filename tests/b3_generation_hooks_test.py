@@ -49,6 +49,23 @@ patched = b3_hooks.apply(counter, 'main', hit, b3_hooks.MAIN_SHA256)
 assert patched.count('nx::b3::fps_ci(0x435754ull, c.x[19] + 0x2a78ull, uint32_t(c.x[8]), 1, -1)') == 1
 assert b3_hooks.apply(patched, 'main', hit, b3_hooks.MAIN_SHA256) == patched
 assert b3_hooks.includes(patched) == '#include <nx/b3_fps_counters.h>\n'
+# Ridden spider jump (#453): on_ground fastpath + state 268 wall_held (both plain and use_local forms).
+og = body(0x0009FE38, '    c.x[0] = 1;\n    return;')
+og_patched = b3_hooks.apply(og, 'main', 0x0009FE38, b3_hooks.MAIN_SHA256)
+assert 'if (nx::b3::try_on_ground(c)) return;' in og_patched
+assert b3_hooks.apply(og_patched, 'main', 0x0009FE38, b3_hooks.MAIN_SHA256) == og_patched
+assert b3_hooks.includes(og_patched) == '#include <nx/b3_fps_counters.h>\n'
+wall_fn = 0x00198298
+wall_filler = '\n'.join('    c.x[0] = 0; // nop' for _ in range((0x00199128 - wall_fn) // 4))
+wall_mov = '    c.x[25] = uint32_t(c.x[0]); // mov w25, w0'
+wall_src = body(wall_fn, wall_filler + '\n' + wall_mov + '\n    return; // ret')
+wall_patched = b3_hooks.apply(wall_src, 'main', wall_fn, b3_hooks.MAIN_SHA256)
+assert 'nx::b3::wall_held(c.x[0], c.x[19]); c.x[25] = uint32_t(c.x[0]);' in wall_patched
+assert b3_hooks.apply(wall_patched, 'main', wall_fn, b3_hooks.MAIN_SHA256) == wall_patched
+assert b3_hooks.includes(wall_patched) == '#include <nx/b3_fps_counters.h>\n'
+wall_local = body(wall_fn, '    uint64_t r0 = c.x[0], r19 = c.x[19], r25 = c.x[25];\n' + wall_filler + '\n    r25 = uint32_t(r0); // mov w25, w0\n    return; // ret')
+wall_local_patched = b3_hooks.apply(wall_local, 'main', wall_fn, b3_hooks.MAIN_SHA256)
+assert 'nx::b3::wall_held(r0, r19); r25 = uint32_t(r0);' in wall_local_patched
 try:
     b3_hooks.apply(counter.replace('// subs w8, w8, #1', '// subs w8, w9, #1'), 'main', hit, b3_hooks.MAIN_SHA256)
 except ValueError:

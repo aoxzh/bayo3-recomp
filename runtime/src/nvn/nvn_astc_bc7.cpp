@@ -111,6 +111,17 @@ void load(Cache& c) {
 }
 
 void write_file(uint64_t key, const uint8_t* data, uint64_t size) {
+    struct PendingGuard {
+        uint64_t key;
+        bool done = false;
+        ~PendingGuard() {
+            if (!done) {
+                Cache& c = cache();
+                std::lock_guard lk(c.lock);
+                c.pending.erase(key);
+            }
+        }
+    } guard{key};
     const std::string final_path = path_of(key), tmp = final_path + ".tmp";
     FILE* f = plat::fopen_utf8(tmp, "wb");
     if (!f) return;
@@ -125,11 +136,15 @@ void write_file(uint64_t key, const uint8_t* data, uint64_t size) {
         return;
     }
     fs::rename(fs::u8path(tmp), fs::u8path(final_path), ec);
-    if (ec) return;
+    if (ec) {
+        fs::remove(fs::u8path(tmp), ec);
+        return;
+    }
     Cache& c = cache();
     std::lock_guard lk(c.lock);
     c.keys.insert(key);
     c.pending.erase(key);
+    guard.done = true;
     c.written++, c.written_bytes += size;
     if (c.written % 200 == 1)
         log("nvn/vk: ASTC as BC7: %llu textures written to the cache (%.1f MB), %llu read from it (%.1f MB), "
@@ -158,7 +173,11 @@ void worker() {
 void start_threads(Cache& c) {  // under c.lock
     if (c.threads) return;
     c.threads = true;
-    const unsigned n = std::clamp(std::thread::hardware_concurrency() / 4, 1u, 4u);
+    unsigned n = std::clamp(std::thread::hardware_concurrency() / 2, 1u, 8u);
+    if (const char* e = std::getenv("NX_TEXCACHE_THREADS")) {
+        const unsigned v = unsigned(std::strtoul(e, nullptr, 10));
+        if (v >= 1 && v <= 16) n = v;
+    }
     for (unsigned i = 0; i < n; i++) std::thread(worker).detach();
 }
 

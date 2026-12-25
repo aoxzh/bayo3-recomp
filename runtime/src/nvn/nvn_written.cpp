@@ -890,7 +890,7 @@ Upload read_upload(VkCommandBuffer cb, const uint8_t* p, uint64_t size, uint64_t
 }
 
 bool written_overlaps(const uint8_t* p, uint64_t size) {
-    return p && size && !g_regions.empty() && !overlapping(p, size).empty();
+    return p && size && !g_regions.empty() && touches_region(p, size);
 }
 
 uint64_t written_texture_version(const uint8_t* p, uint64_t size) {
@@ -956,9 +956,25 @@ bool draw_inputs(VkCommandBuffer cb, const ShaderInfo* vs, bool indexed, const C
         const uint64_t t0 = prof ? plat::monotonic_ns() : 0;
         const uint64_t padded = std::max<uint64_t>((size + 15) & ~15ull, 16);
         // A stream no GPU write of this submit meets: its kept buffer when it has one (nvn_kept.cpp).
+        // Check touches_region once instead of asking written_overlaps and then written_read again.
         auto* kept = kept_hooks().upload;
-        if (!(kept && p && !written_overlaps(p, size) && kept(p, size, padded, in.vertex[s], false)))
+        const bool touches = p && size && !g_regions.empty() && !written_separate() && touches_region(p, size);
+        if (!touches && kept && p && kept(p, size, padded, in.vertex[s], false)) {
+            // bound directly from kept buffer
+        } else if (touches) {
             in.vertex[s] = read_upload(cb, p, size, padded, 16);
+        } else if (direct_reads() && p && size) {
+            Upload d = host_import_upload(p, std::max(size, padded), size);
+            if (d.buffer && d.offset % 16 == 0) {
+                g_direct_reads++;
+                g_direct_read_bytes += size;
+                in.vertex[s] = d;
+            } else {
+                in.vertex[s] = dedup_upload(p, size, padded, 16, async_gpu());
+            }
+        } else {
+            in.vertex[s] = dedup_upload(p, size, padded, 16, async_gpu());
+        }
         if (prof) g_in_streams++, g_in_bytes += size, g_in_upload_ns += plat::monotonic_ns() - t0;
     }
     if (!indexed) return true;

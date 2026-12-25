@@ -158,7 +158,16 @@ constexpr uint32_t kHandleSlots = 2048;  // a course frame names a few hundred h
 HandleSlot g_handle_slots[kHandleSlots];
 uint64_t g_handle_generation = 1, g_handle_mark = 0;
 uint32_t g_handle_used = 0;
-uint64_t g_handle_hits = 0, g_handle_misses = 0, g_sets_skipped = 0;
+uint64_t g_handle_hits = 0, g_handle_misses = 0, g_sets_skipped = 0, g_sets_bound_kept = 0;
+
+struct BoundSets {
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VkDescriptorSet sets[4] = {};
+    uint32_t noff = 0;
+    uint32_t offsets[64] = {};
+};
+BoundSets g_bound_sets[2];  // 0 graphics, 1 compute
 
 void handles_reset() { g_handle_generation++, g_handle_used = 0; }
 
@@ -740,27 +749,61 @@ void bind_sets(VkCommandBuffer cb, VkPipelineBindPoint point, const ProgramLayou
         p_vkCmdBindDescriptorSets(cb, point, layout.layout, 0, 4, d.sets, noff, offsets);
         return;
     }
+    const int bp = point == VK_PIPELINE_BIND_POINT_COMPUTE ? 1 : 0;
+    BoundSets& prev = g_bound_sets[bp];
+    const bool shadow = !draw_slow(kSlowState);
+    if (!shadow || prev.cb != cb || prev.layout != layout.layout) {
+        prev.cb = cb;
+        prev.layout = layout.layout;
+        std::memset(prev.sets, 0, sizeof prev.sets);
+        prev.noff = 0;
+    }
+    const bool dyn_same = prev.noff == noff && (noff == 0 || std::memcmp(prev.offsets, offsets, noff * sizeof(uint32_t)) == 0);
+    auto needs_bind = [&](uint32_t k) {
+        if (!d.sets[k]) return false;
+        if (!shadow) return true;
+        if (prev.sets[k] != d.sets[k]) return true;
+        return k == 0 && !dyn_same;
+    };
     for (uint32_t k = 0; k < 4;) {
         if (!d.sets[k]) {
             k++, g_sets_skipped++;
             continue;
         }
+        if (!needs_bind(k)) {
+            k++, g_sets_bound_kept++;
+            continue;
+        }
         uint32_t n = 1;
-        while (k + n < 4 && d.sets[k + n]) n++;
+        while (k + n < 4 && needs_bind(k + n)) n++;
         p_vkCmdBindDescriptorSets(cb, point, layout.layout, k, n, d.sets + k, k == 0 ? noff : 0, offsets);
+        for (uint32_t j = 0; j < n; ++j) prev.sets[k + j] = d.sets[k + j];
+        if (k == 0) {
+            prev.noff = noff;
+            if (noff) std::memcpy(prev.offsets, offsets, noff * sizeof(uint32_t));
+        }
         k += n;
     }
+}
+
+void sets_forget_bound() {
+    g_bound_sets[0] = BoundSets{};
+    g_bound_sets[1] = BoundSets{};
 }
 
 // Texture bindings of a program's stages and their handles, into g_textures. kNeedBreak: one needs a transfer or a
 // layout change (so no render pass may be open while the sets are built); kSampledPending: one has a pending clear.
 uint32_t gather_textures(const std::vector<const ShaderInfo*>& shaders) {
+    return gather_textures(shaders, program_layout(shaders));
+}
+
+uint32_t gather_textures(const std::vector<const ShaderInfo*>& shaders, const ProgramLayout& layout) {
+    (void)shaders;
     DrawTextures& t = g_textures;
     if (draw_slow(kSlowScratch))
         t = DrawTextures{};
     else
         t.bindings.clear();
-    const ProgramLayout& layout = program_layout(shaders);
     const auto& sampled = layout.sampled;
     for (const ProgramBinding& ref : sampled) t.bindings.push_back({ref.shader, ref.binding});
     uint32_t out = layout.images.empty() ? 0 : kNeedBreak;  // storage images change layout
@@ -831,12 +874,17 @@ bool draw_inputs_shared(VkCommandBuffer cb, const ShaderInfo* vs, bool indexed, 
     if (!p) return false;
     in.index_type = vk_index_type(c.mask);
     uint64_t bytes = uint64_t(uint32_t(c.i[0])) * index_size(c.mask);
-    if (!written_read(cb, p, bytes, bytes, index_size(c.mask), in.index)) in.index = dedup_upload(p, bytes, bytes, 16, async_gpu());
+    if (!written_read(cb, p, bytes, bytes, index_size(c.mask), in.index)) {
+        auto* kept = kept_hooks().upload;
+        if (!(kept && kept(p, bytes, bytes, in.index, true)))
+            in.index = dedup_upload(p, bytes, bytes, 16, async_gpu());
+    }
     return true;
 }
 
 void sets_begin_submit() {
     handles_reset();
+    sets_forget_bound();
     g_set_generation++, g_set_used = 0, g_set_arena.clear();
     g_support_used = g_constants_used = 0;
     for (ZeroUpload& entry : g_zero_uploads) entry = {};
@@ -847,10 +895,10 @@ void sets_log() {
     if (g_handle_hits + g_handle_misses + g_sets_skipped)
         log("nvn: texture handles: %llu from the submit's cache, %llu looked up; %llu empty descriptor sets skipped",
             (unsigned long long)g_handle_hits, (unsigned long long)g_handle_misses, (unsigned long long)g_sets_skipped);
-    if (g_set_hits + g_set_misses)
-        log("nvn: descriptor sets: %llu reused from the submit's cache, %llu made", (unsigned long long)g_set_hits,
-            (unsigned long long)g_set_misses);
-    g_handle_hits = g_handle_misses = g_sets_skipped = g_set_hits = g_set_misses = 0;
+    if (g_set_hits + g_set_misses + g_sets_bound_kept)
+        log("nvn: descriptor sets: %llu reused from the submit's cache, %llu made (%llu binds already in place)",
+            (unsigned long long)g_set_hits, (unsigned long long)g_set_misses, (unsigned long long)g_sets_bound_kept);
+    g_handle_hits = g_handle_misses = g_sets_skipped = g_set_hits = g_set_misses = g_sets_bound_kept = 0;
 }
 
 }  // namespace nx::nvn::replay

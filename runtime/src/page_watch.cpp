@@ -9,7 +9,9 @@
 #include "platform.h"
 
 #if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
 #else
 #include <sys/mman.h>
@@ -119,9 +121,10 @@ bool page_watch_fault(uint64_t page) {
     if (!ent || !(ent->load(std::memory_order_acquire) & kPwTrack)) return false;
     PwLock lock;
     const uint64_t v = ent->load(std::memory_order_relaxed);
-    if (v & kPwTrack) ent->store(kPwTrack | (g_pw_seq.load(std::memory_order_relaxed) & kPwSeq), std::memory_order_release);
-    // Also when it was forgotten meanwhile: the page is ours to make writable (commit made it so already, or the
-    // store is into memory being decommitted, which then fails as before once decommit's PROT_NONE lands).
+    // Re-check under PwLock: a concurrent decommit/forget may have cleared kPwTrack and applied PROT_NONE
+    // while we waited for the lock. Never silently restore RW on a forgotten/decommitted page.
+    if (!(v & kPwTrack)) return false;
+    ent->store(kPwTrack | (g_pw_seq.load(std::memory_order_relaxed) & kPwSeq), std::memory_order_release);
     set_prot(page, page_size(), true);
     g_pw_faults.fetch_add(1, std::memory_order_relaxed);
     return true;
@@ -143,8 +146,11 @@ uint64_t page_watch_protect(uint64_t addr, uint64_t size) {
     PwLock lock;
     const uint64_t stamp = g_pw_seq.fetch_add(1) + 1;
     // Mark first, then protect the runs that were writable: a store between the two lands unseen, but it is older
-    // than anything the caller copies after this returns.
+    // than anything the caller copies after this returns. Track how far we progressed so a partial failure only
+    // rolls back pages we touched (and falls back to per-page restore if a bulk VirtualProtect/mprotect spans
+    // regions, never leaving a page read-only while untracked).
     uint64_t run = 0;
+    uint64_t reached = b;
     bool ok = true;
     auto flush = [&](uint64_t end) {
         if (run && !set_prot(run, end - run, false)) ok = false;
@@ -161,15 +167,22 @@ uint64_t page_watch_protect(uint64_t addr, uint64_t size) {
         const uint64_t v = ent->load(std::memory_order_relaxed);
         if ((v & (kPwProt | kPwTrack)) == (kPwProt | kPwTrack)) {
             flush(p);
+            reached = p + ps;
             continue;
         }
         ent->store(kPwProt | kPwTrack | (v & kPwSeq), std::memory_order_release);
         if (!run) run = p;
+        reached = p + ps;
     }
-    flush(e);
+    flush(reached);
     if (!ok) {
-        // mprotect refused (the mapping count, ENOMEM) or no table: give the pages back, report "not watched".
-        if (pw_release_locked(b, e, true)) set_prot(b, e - b, true);
+        // Restore writable access on the prefix we touched, keeping kPwTrack set so any concurrent fault on a
+        // page shared with another range is still handled safely rather than crashing.
+        if (reached > b && pw_release_locked(b, reached, false)) {
+            if (!set_prot(b, reached - b, true)) {
+                for (uint64_t p = b; p < reached; p += ps) set_prot(p, ps, true);
+            }
+        }
         g_pw_failed.fetch_add(1, std::memory_order_relaxed);
         return 0;
     }

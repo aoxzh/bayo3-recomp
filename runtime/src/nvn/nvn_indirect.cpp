@@ -279,8 +279,14 @@ bool prepare_indexed_indirect(VkCommandBuffer cb, const ShaderInfo* vs, const Cm
         for (auto s : indices) for (uint64_t k = 0; k < s.size; ++k) dst[at++] = s.p[k];
         in.index_type = VK_INDEX_TYPE_UINT16;
     } else {
-        in.index = read_spans(cb, indices, index_bytes);
-        in.index_type = vk_index_type(c.mask);
+        auto* kept = replay::kept_hooks().upload;
+        if (indices.size() == 1 && !index_generated && kept &&
+            kept(indices[0].p, index_bytes, index_bytes, in.index, true)) {
+            in.index_type = vk_index_type(c.mask);
+        } else {
+            in.index = read_spans(cb, indices, index_bytes);
+            in.index_type = vk_index_type(c.mask);
+        }
     }
     return true;
 }

@@ -286,13 +286,28 @@ bool init() {
         // Enable the name this driver actually exposes (the core KHR alias needs no separate enable on 1.4+).
         if (has_divisor_ext) dexts.push_back(VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME);
     }
-    // Experimental pipeline optimizations. Extension presence alone is not a
-    // feature: query each feature and enable exactly the bits used below.
+    // Pipeline optimizations (opt-out with =0):
+    // - Dynamic cull/front (core Vulkan 1.3) and EDS3 blend/mask cut pipeline permutation counts sharply.
+    // - Graphics Pipeline Library (3-part stage libraries) cuts first-time pipeline compile stutters on desktop GPUs
+    //   that expose both extensions (off by default on Android/Mali/portability unless NX_GRAPHICS_PIPELINE_LIBRARY=1).
     const char* opt_dynamic = std::getenv("NX_EXTENDED_DYNAMIC_STATE");
-    const bool want_dynamic = opt_dynamic && opt_dynamic[0] == '1';
+    const bool want_dynamic = opt_dynamic ? (opt_dynamic[0] == '1') : (props.apiVersion >= VK_API_VERSION_1_3);
+    const bool want_eds3 = opt_dynamic ? (opt_dynamic[0] == '1') :
+#if defined(__ANDROID__)
+                                       false;
+#else
+                                       (props.apiVersion >= VK_API_VERSION_1_3 && props.vendorID != 0x13b5);
+#endif
     const char* opt_gpl = std::getenv("NX_GRAPHICS_PIPELINE_LIBRARY");
-    const bool want_gpl = opt_gpl && opt_gpl[0] == '1';
-    const bool has_eds3 = want_dynamic && has_extension(dext, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);
+    const bool has_portability = has_extension(dext, "VK_KHR_portability_subset");
+    const bool default_gpl =
+#if defined(__ANDROID__) || defined(__APPLE__)
+        false;
+#else
+        !has_portability && props.apiVersion >= VK_API_VERSION_1_3 && props.vendorID != 0x13b5;
+#endif
+    const bool want_gpl = opt_gpl ? (opt_gpl[0] == '1') : default_gpl;
+    const bool has_eds3 = want_eds3 && has_extension(dext, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);
     const bool has_gpl = want_gpl && has_extension(dext, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME) &&
                          has_extension(dext, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME);
     VkPhysicalDeviceExtendedDynamicState3FeaturesEXT feds3{

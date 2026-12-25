@@ -136,12 +136,18 @@ void draw_command(VkCommandBuffer cb, const Cmd& c, const CmdList& list, const T
         case Cmd::SetTexturePool: s.texture_pool = c.a[0]; break;
         case Cmd::SetSamplerPool: s.sampler_pool = c.a[0]; break;
         case Cmd::BindVertexAttribs:
-            if (auto* p = blob(c.n * sizeof(VertexAttrib)))
-                s.attribs.assign(reinterpret_cast<const VertexAttrib*>(p), reinterpret_cast<const VertexAttrib*>(p) + c.n);
+            if (auto* p = blob(c.n * sizeof(VertexAttrib))) {
+                const auto* src = reinterpret_cast<const VertexAttrib*>(p);
+                if (s.attribs.size() != c.n || (c.n && std::memcmp(s.attribs.data(), src, c.n * sizeof(VertexAttrib)) != 0))
+                    s.attribs.assign(src, src + c.n);
+            }
             break;
         case Cmd::BindVertexStreams:
-            if (auto* p = blob(c.n * sizeof(VertexStream)))
-                s.streams.assign(reinterpret_cast<const VertexStream*>(p), reinterpret_cast<const VertexStream*>(p) + c.n);
+            if (auto* p = blob(c.n * sizeof(VertexStream))) {
+                const auto* src = reinterpret_cast<const VertexStream*>(p);
+                if (s.streams.size() != c.n || (c.n && std::memcmp(s.streams.data(), src, c.n * sizeof(VertexStream)) != 0))
+                    s.streams.assign(src, src + c.n);
+            }
             break;
         case Cmd::BindBlendState:
             if (auto* p = blob(sizeof(BlendTarget))) {
@@ -180,11 +186,13 @@ void draw_command(VkCommandBuffer cb, const Cmd& c, const CmdList& list, const T
             }
             if (c.blob < list.blobs.size())
                 if (uint8_t* p = const_cast<uint8_t*>(guest_bytes(c.a[0] + off))) {
-                    copy_behind::wait_for(p, list.blobs[c.blob].size());
-                    std::memcpy(p, list.blobs[c.blob].data(), list.blobs[c.blob].size());
-                    dedup_invalidate(p, list.blobs[c.blob].size());
-                    if (auto* k = kept_hooks().cpu_write) k(p, list.blobs[c.blob].size());
-                    written_cpu_write(p, list.blobs[c.blob].size());
+                    const size_t n = list.blobs[c.blob].size();
+                    copy_behind::wait_for(p, n);
+                    plat::page_watch_host_write(p, n);
+                    std::memcpy(p, list.blobs[c.blob].data(), n);
+                    dedup_invalidate(p, n);
+                    if (auto* k = kept_hooks().cpu_write) k(p, n);
+                    written_cpu_write(p, n);
                 }
             break;
         }
@@ -197,6 +205,7 @@ void draw_command(VkCommandBuffer cb, const Cmd& c, const CmdList& list, const T
                 static const bool fake = std::getenv("NX_FAKE_GPU_TIME") != nullptr;
                 uint64_t v[2] = {++reports, fake ? submit_start_ns() : plat::monotonic_ns()};
                 copy_behind::wait_for(p, sizeof v);
+                plat::page_watch_host_write(p, sizeof v);
                 std::memcpy(p, v, sizeof v);
                 dedup_invalidate(p, sizeof v);
                 if (auto* k = kept_hooks().cpu_write) k(p, sizeof v);

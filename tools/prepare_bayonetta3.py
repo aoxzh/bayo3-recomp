@@ -102,7 +102,10 @@ def load_config(path):
     if source_name.is_absolute() or '..' in source_name.parts:
         raise ValueError('Version configuration source must be an archive relative to config')
     source = path.parent / source_name
-    if digest(source) != cfg['provenance']['source_sha256']:
+    raw_source = source.read_bytes()
+    expected_sha = cfg['provenance']['source_sha256']
+    if (hashlib.sha256(raw_source).hexdigest() != expected_sha and
+            hashlib.sha256(raw_source.replace(b'\r\n', b'\n')).hexdigest() != expected_sha):
         raise ValueError('Version configuration source SHA256 mismatch')
     reference = json.loads(source.read_text(encoding='utf-8'))
     for key in ('title_id', 'version', 'runtime_modules', 'romfs_marker'):

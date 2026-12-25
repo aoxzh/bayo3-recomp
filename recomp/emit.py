@@ -123,6 +123,9 @@ _RE_CX = re.compile(r"\bc\.x\[(\d+)\]")
 _RE_CV = re.compile(r"\bc\.v\[(\d+)\]")
 _RE_WX = re.compile(r"\bc\.x\[(\d+)\]\s*(?:[+\-*/%&|^]|<<|>>)?=(?!=)")
 _RE_WV = re.compile(r"\bc\.v\[(\d+)\](?:\.[A-Za-z0-9_]+|\[[^\]]+\])*\s*(?:[+\-*/%&|^]|<<|>>)?=(?!=)")
+_RE_FL_FIELD = re.compile(r"\bc\.(nf|zf|cf|vf)\b")
+_RE_FL_CALL = re.compile(r"\b(nx::(?:adds64|adds32|subs64|subs32|logic64|logic32|set_nzcv|get_nzcv|fcmp)\()\s*c\b")
+_RE_FL_WRITE = re.compile(r"\bnx::(?:adds64|adds32|subs64|subs32|logic64|logic32|set_nzcv|fcmp)\(\s*c\b")
 _FL = "/*FL*/"
 _RL = "/*RL*/"
 
@@ -265,9 +268,11 @@ class Emitter(ExtOps, VecLdSt, IntOps, FpOps, NeonOps, NeonWideOps):
         out = [f"void {self.fn(f.start)}(nx::CPU& NX_RESTRICT c) {{"]
         sj = self.setjmp_sites
         use_local = (self.local_regs and not sj and f.start not in self.trace_sp
-                     and not (self.prefix == "main" and f.start in b3_hooks.FPS_FUNCTIONS))
+                     and not (self.prefix == "main" and f.start in b3_hooks.NO_LOCAL_FUNCTIONS))
         flush_s = ""
         reload_s = ""
+        uses_fl = False
+        writes_fl = False
         if use_local:
             used_x, used_v, written_x, written_v = set(), set(), set(), set()
             for _, stmt, _ in body:
@@ -280,7 +285,12 @@ class Emitter(ExtOps, VecLdSt, IntOps, FpOps, NeonOps, NeonWideOps):
                     written_x.add(int(m.group(1)))
                 for m in _RE_WV.finditer(code_part):
                     written_v.add(int(m.group(1)))
-            if not used_x and not used_v:
+                if not writes_fl and _RE_FL_WRITE.search(code_part):
+                    writes_fl = True
+                    uses_fl = True
+                elif not uses_fl and (_RE_FL_FIELD.search(code_part) or _RE_FL_CALL.search(code_part)):
+                    uses_fl = True
+            if not used_x and not used_v and not uses_fl:
                 use_local = False
             else:
                 sx, sv = sorted(used_x), sorted(used_v)
@@ -289,8 +299,14 @@ class Emitter(ExtOps, VecLdSt, IntOps, FpOps, NeonOps, NeonWideOps):
                     out.append("    uint64_t " + ", ".join(f"rx{n} = c.x[{n}]" for n in sx) + ";")
                 if sv:
                     out.append("    nx::V128 " + ", ".join(f"rv{n} = c.v[{n}]" for n in sv) + ";")
+                if uses_fl:
+                    out.append("    nx::Flags rfl{c.nf, c.zf, c.cf, c.vf};")
                 fp = [f"c.x[{n}] = rx{n};" for n in wx] + [f"c.v[{n}] = rv{n};" for n in wv]
+                if writes_fl:
+                    fp.append("c.nf = rfl.nf; c.zf = rfl.zf; c.cf = rfl.cf; c.vf = rfl.vf;")
                 rp = [f"rx{n} = c.x[{n}];" for n in sx] + [f"rv{n} = c.v[{n}];" for n in sv]
+                if uses_fl:
+                    rp.append("rfl = {c.nf, c.zf, c.cf, c.vf};")
                 flush_s = (" ".join(fp) + " ") if fp else ""
                 reload_s = (" " + " ".join(rp)) if rp else ""
         if sj:
@@ -307,11 +323,17 @@ class Emitter(ExtOps, VecLdSt, IntOps, FpOps, NeonOps, NeonWideOps):
                     code_part, tail = stmt.split(" // ", 1)
                     code_part = _RE_CX.sub(r"rx\1", code_part)
                     code_part = _RE_CV.sub(r"rv\1", code_part)
+                    if uses_fl:
+                        code_part = _RE_FL_FIELD.sub(r"rfl.\1", code_part)
+                        code_part = _RE_FL_CALL.sub(r"\1rfl", code_part)
                     code_part = code_part.replace(_FL, flush_s).replace(_RL, reload_s)
                     stmt = code_part + " // " + tail
                 else:
                     stmt = _RE_CX.sub(r"rx\1", stmt)
                     stmt = _RE_CV.sub(r"rv\1", stmt)
+                    if uses_fl:
+                        stmt = _RE_FL_FIELD.sub(r"rfl.\1", stmt)
+                        stmt = _RE_FL_CALL.sub(r"\1rfl", stmt)
                     stmt = stmt.replace(_FL, flush_s).replace(_RL, reload_s)
             else:
                 stmt = stmt.replace(_FL, "").replace(_RL, "")

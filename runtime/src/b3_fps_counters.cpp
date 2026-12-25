@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "nx/cpu.h"      // CPU, NX_BASE
 #include "nx/runtime.h"  // log
 
 namespace nx::b3 {
@@ -42,6 +43,9 @@ struct State {
     // NX_FPS_COUNTERS_PROBE=<n>: every n updates, how many visits there were and how far they moved in all.
     uint64_t visits = 0;
     double moved = 0.0;
+    // Ridden spider jump air-time tracker (Witch-Time #453).
+    float spider_air = 0.0f;
+    uint64_t spider_last = 0;
 };
 
 State& state() {
@@ -252,6 +256,46 @@ void fps_counters_publish(float step, bool enabled) {
     s.updates.store(n, std::memory_order_release);
 }
 
+bool jump_may_land(float* air, uint64_t* last, uint64_t now, float step) {
+    if (now != *last) {
+        *air = now == *last + 1 ? *air + step : step;
+        *last = now;
+    }
+    return *air >= 0.95f;
+}
+
+// f_0009FE38(object x0) -> does it stand on something? In states 264 (jump) and 268 (jump off a wall) the ridden
+// Phantasmaraneae casts a 0.5-unit downward ray from its first frame in the air: above ~70 fps it has not risen
+// 0.5 yet and lands immediately. Suppress landing at those four call sites until one 60 Hz frame of flight (#453).
+bool try_on_ground(nx::CPU& c) {
+    State& s = state();
+    uint64_t now = 0;
+    if (!on(s, now)) return false;
+    const uint64_t off = c.x[30] - NX_BASE;
+    if (off != 0x00191D00ull && off != 0x00192394ull && off != 0x001986B0ull && off != 0x00198F4Cull) return false;
+    if (!c.x[0]) return false;
+    float step = 0.0f;
+    std::memcpy(&step, reinterpret_cast<const void*>(std::uintptr_t(c.x[0] + 0x160d0)), sizeof(step));
+    if (!std::isfinite(step) || step <= 0.0f) return false;
+    Guard g(s);
+    if (!jump_may_land(&s.spider_air, &s.spider_last, now, step)) {
+        c.x[0] = 0;
+        return true;
+    }
+    return false;
+}
+
+// State 268 wall jump (0x00198298, site 0x00199128): the climbable building switches collision off on a fixed timer
+// that expires 1-2 updates early above 60 fps. Count the wall as present until step 3 (flight) begins (#453).
+void wall_held(uint64_t& hit, uint64_t obj) {
+    State& s = state();
+    uint64_t now = 0;
+    if (!on(s, now) || uint32_t(hit) != 0 || !obj) return;
+    uint32_t step_id = 0;
+    std::memcpy(&step_id, reinterpret_cast<const void*>(std::uintptr_t(obj + 0x145c)), sizeof(step_id));
+    if (step_id < 3) hit = 1;
+}
+
 void fps_counters_reset() {
     State& s = state();
     Guard g(s);
@@ -264,6 +308,8 @@ void fps_counters_reset() {
     s.slots.fill(Counter{});
     s.visits = 0;
     s.moved = 0.0;
+    s.spider_air = 0.0f;
+    s.spider_last = 0;
 }
 
 }  // namespace nx::b3
