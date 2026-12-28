@@ -124,8 +124,8 @@ _RE_CV = re.compile(r"\bc\.v\[(\d+)\]")
 _RE_WX = re.compile(r"\bc\.x\[(\d+)\]\s*(?:[+\-*/%&|^]|<<|>>)?=(?!=)")
 _RE_WV = re.compile(r"\bc\.v\[(\d+)\](?:\.[A-Za-z0-9_]+|\[[^\]]+\])*\s*(?:[+\-*/%&|^]|<<|>>)?=(?!=)")
 _RE_FL_FIELD = re.compile(r"\bc\.(nf|zf|cf|vf)\b")
-_RE_FL_CALL = re.compile(r"\b(nx::(?:adds64|adds32|subs64|subs32|logic64|logic32|set_nzcv|get_nzcv|fcmp)\()\s*c\b")
-_RE_FL_WRITE = re.compile(r"\bnx::(?:adds64|adds32|subs64|subs32|logic64|logic32|set_nzcv|fcmp)\(\s*c\b")
+_RE_FL_CALL = re.compile(r"\b(nx::(?:adds64|adds32|subs64|subs32|logic64|logic32|set_nzcv|get_nzcv|fcmp(?:<\w+>)?)\()\s*c\b")
+_RE_FL_WRITE = re.compile(r"\bnx::(?:adds64|adds32|subs64|subs32|logic64|logic32|set_nzcv|fcmp(?:<\w+>)?)\(\s*c\b")
 _FL = "/*FL*/"
 _RL = "/*RL*/"
 
