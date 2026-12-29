@@ -55,6 +55,10 @@
 #include "platform.h"
 #include "render_scale.h"
 
+namespace nx::nvn {
+void pipeline_cache_flush();  // nvn_pipeline_cache.cpp; the platform's normal exit path calls it
+}
+
 namespace nx {
 void boot();
 // kernel_watch.cpp: the guest-first crash report. The platform handler only extracts the host registers.
@@ -239,6 +243,7 @@ void start_thread(ThreadFn fn, void* arg, size_t stack_size) {
 
 void exit_thread() { pthread_exit(nullptr); }
 void exit_process(int code) {
+    nx::nvn::pipeline_cache_flush();  // the cache writer runs on its own thread; do not drop this scene's pipelines
     nx::log_flush();  // the logger writes on its own thread
     _exit(code);
 }

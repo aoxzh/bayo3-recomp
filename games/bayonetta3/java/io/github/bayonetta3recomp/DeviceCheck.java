@@ -93,11 +93,12 @@ final class DeviceCheck {
             else if (n < 730) r.weak.add(gpu + Tr.t(": a mid-range GPU, expect a low frame rate"));
         } else if (mali.find()) {
             int n = Integer.parseInt(mali.group(1));
-            // Two digits: Bifrost and the first Valhall parts. G31-G76: entry-level or old drivers (the Mali-G57 MC2
-            // of #9 could not build one pipeline); G68/G77/G78: mid-range. Three digits (G610 up), Immortalis: untested.
-            if (n < 100 && n != 68 && n != 77 && n != 78)
+            // Two digits (10-99): Bifrost and the first Valhall parts. G31-G76: entry-level or old drivers (the
+            // Mali-G57 MC2 of #9 could not build one pipeline); G68/G77/G78: mid-range. Single-digit Arm 5th-Gen
+            // (Mali-G1-Ultra, Mali-G2-*), three-digit (G610 up), and Immortalis: modern, untested.
+            if (n >= 10 && n < 100 && n != 68 && n != 77 && n != 78)
                 r.below.add(gpu + " " + Tr.t("(its driver could not build the game's shaders on a Mali-G57)"));
-            else if (n < 100) r.weak.add(gpu + Tr.t(": a mid-range GPU, expect a low frame rate"));
+            else if (n >= 10 && n < 100) r.weak.add(gpu + Tr.t(": a mid-range GPU, expect a low frame rate"));
             else r.weak.add(gpu + Tr.t(": not tested yet"));
         } else if (gpu.startsWith("Mali-T") || gpu.contains("PowerVR") || gpu.contains("Maleoon")) {
             r.below.add(gpu + " " + Tr.t("(too old for the game's shaders)"));

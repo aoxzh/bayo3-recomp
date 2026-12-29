@@ -349,7 +349,9 @@ def translate(a):
                    '--spirv-val', str(a.spirv_val), '--target-env', 'vulkan1.2']
             with (dest/'process.log').open('w') as log:
                 try:
-                    p = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, env=env(a), timeout=a.batch_timeout)
+                    flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == 'nt' else 0
+                    p = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, env=env(a),
+                                       timeout=a.batch_timeout, creationflags=flags)
                     code = p.returncode
                 except subprocess.TimeoutExpired:
                     code = -1
@@ -429,10 +431,19 @@ def verify(a):
     if p.returncode:
         raise ValueError('runtime contract verification failed; see verification.log')
     results = list(csv.DictReader((WORK/'spirv/results.tsv').open(), delimiter='\t'))
-    for index, r in enumerate(results, 1):
-        subprocess.run([str(a.spirv_val), '--target-env', 'vulkan1.2', str(WORK/'spirv'/(r['hash']+'.spv'))], check=True, env=env(a))
-        if index % 500 == 0:
-            print(f'validated {index}/{len(results)} Vulkan modules', flush=True)
+    run_env = env(a)
+    flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == 'nt' else 0
+    val_cmd = [str(a.spirv_val), '--target-env', 'vulkan1.2']
+    import concurrent.futures
+
+    def validate_one(r):
+        subprocess.run(val_cmd + [str(WORK/'spirv'/(r['hash']+'.spv'))], check=True, env=run_env,
+                       creationflags=flags)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, a.parallel)) as pool:
+        for index, _ in enumerate(pool.map(validate_one, results), 1):
+            if index % 500 == 0 or index == len(results):
+                print(f'validated {index}/{len(results)} Vulkan modules', flush=True)
     js(WORK/'verification.json', dict(status='pass', runtime_sources=[dict(path=str(p), sha256=sha(p)) for p in
         [ROOT/'runtime/src/nvn/nvn_shaders.cpp', ROOT/'runtime/src/nvn/nvn_spirv_reflect.cpp', ROOT/'runtime/src/nvn/nvn_shaders.h']],
         modules=len(results), results_sha256=sha(WORK/'spirv/results.tsv'),

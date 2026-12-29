@@ -36,9 +36,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 
@@ -101,8 +103,12 @@ class SetupError(Exception):
     pass
 
 
+_SAY_LOCK = threading.Lock()
+
+
 def say(message):
-    print(f'b3: {message}', flush=True)
+    with _SAY_LOCK:
+        print(f'b3: {message}', flush=True)
 
 
 def load(path, default):
@@ -127,8 +133,12 @@ def sha256(path, algorithm='sha256'):
     return h.hexdigest()
 
 
-def run(cmd, log=None, cwd=None, env=None):
-    """Run a command; its output goes to `log` (and the last lines to the console on failure)."""
+def run(cmd, log=None, cwd=None, env=None, progress=None):
+    """Run a command; its output goes to `log` (and the last lines to the console on failure).
+
+    When `progress` is given alongside `log`, each output line is also handed to `progress(line)` so long steps
+    can emit periodic status lines to stdout while still recording the full output in `log`.
+    """
     cmd = [str(c) for c in cmd]
     if log is None:
         p = subprocess.run(cmd, cwd=cwd, env=env)
@@ -139,11 +149,84 @@ def run(cmd, log=None, cwd=None, env=None):
     with log.open('a', encoding='utf-8') as f:
         f.write(f'\n$ {subprocess.list2cmdline(cmd)}\n')
         f.flush()
-        p = subprocess.run(cmd, cwd=cwd, env=env, stdout=f, stderr=subprocess.STDOUT)
-    if p.returncode:
+        if progress is None:
+            p = subprocess.run(cmd, cwd=cwd, env=env, stdout=f, stderr=subprocess.STDOUT)
+            rc = p.returncode
+        else:
+            p = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                 text=True, encoding='utf-8', errors='replace')
+            last_flush = time.monotonic()
+            for line in p.stdout:
+                f.write(line)
+                now = time.monotonic()
+                if progress(line) or now - last_flush >= 2.0:
+                    f.flush()
+                    last_flush = now
+            p.stdout.close()
+            rc = p.wait()
+            f.flush()
+    if rc:
         tail = log.read_text(encoding='utf-8', errors='replace').splitlines()[-15:]
-        raise SetupError(f'{Path(cmd[0]).name} failed (exit {p.returncode}); last lines of {log}:\n  ' +
+        raise SetupError(f'{Path(cmd[0]).name} failed (exit {rc}); last lines of {log}:\n  ' +
                          '\n  '.join(tail))
+
+
+_NINJA_PROGRESS_RE = re.compile(r'^\[(\d+)/(\d+)\] (.+)$')
+
+
+def _cpu_progress(program):
+    def on_line(line):
+        s = line.strip()
+        if s.startswith('emitted '):
+            say(f'cpu: {program}: {s}')
+            return True
+        if s.startswith('done: '):
+            # Never start with "done" after `cpu: ` so launcher _task_line only counts whole-step completion.
+            say(f'cpu: {program}: module finished ({s[6:]})')
+            return True
+        return False
+    return on_line
+
+
+def _shader_progress(program):
+    last_tick = [0.0]
+
+    def on_line(line):
+        s = line.strip()
+        m = re.match(r'^translated batch (\d+)/(\d+)$', s)
+        if m:
+            cur, total = int(m.group(1)), int(m.group(2))
+            now = time.monotonic()
+            if cur == 1 or cur == total or cur % 5 == 0 or now - last_tick[0] >= 15.0:
+                last_tick[0] = now
+                say(f'shaders: {program}: {s}')
+                return True
+            return False
+        if s.startswith(('validated ', 'Published verified shader bundle', 'translated ')):
+            say(f'shaders: {program}: {s}')
+            return True
+        return False
+    return on_line
+
+
+def _build_progress(program):
+    last_tick = [0.0]
+
+    def on_line(line):
+        m = _NINJA_PROGRESS_RE.match(line.strip())
+        if not m:
+            return False
+        cur, total, desc = int(m.group(1)), int(m.group(2)), m.group(3)
+        if total <= 2:  # Re-checking globbed directories...
+            return False
+        now = time.monotonic()
+        if cur == 1 or cur >= total - 1 or cur % 20 == 0 or 'Linking ' in desc or now - last_tick[0] >= 15.0:
+            last_tick[0] = now
+            short = desc if 'Linking ' in desc else f'compiling {Path(desc.split()[-1]).name}'
+            say(f'build: {program}: [{cur}/{total}] {short}')
+            return True
+        return False
+    return on_line
 
 
 def is_link(path):
@@ -324,7 +407,7 @@ def build_env(found):
     tmp = WIN / 'tmp'
     tmp.mkdir(parents=True, exist_ok=True)
     env.update(TEMP=str(tmp), TMP=str(tmp), MSBUILDDISABLENODEREUSE='1', DOTNET_CLI_TELEMETRY_OPTOUT='1',
-               DOTNET_NOLOGO='1')
+               DOTNET_NOLOGO='1', PYTHONUNBUFFERED='1')
     return env
 
 
@@ -464,7 +547,7 @@ def build_kraken(found, env, log):
     link = ['-static'] if WINDOWS else (ldflags or ['-static-libstdc++', '-static-libgcc'])
     if ANDROID:  # SSE through sse2neon (the toolset's include/); a shared library run by the APK's runner (B3_DLMAIN)
         shim += ['-I', TOOLSET / 'include', '-fPIC']
-        link = link + ['-shared', '-Dmain=b3_main']
+        link = link + ['-shared', '-Wl,-z,max-page-size=16384', '-Dmain=b3_main']
     say('deps: compiling the Kraken decoder')
     run([found['cxx'], *cflags, '-O2', '-w', *shim, '-include', 'sys/stat.h', '-Dmain=ooz_cli_main',
          '-c', src / 'kraken.cpp', '-o', out / 'kraken.o'], log, env=env)
@@ -641,7 +724,7 @@ def step_cpu(settings, log):
         exefs, romfs = local_layout(settings, program)
         run([found['python'], ROOT / 'tools/prepare_bayonetta3.py', '--generate', '--config', PROGRAMS[program][0],
              '--exefs', exefs, '--romfs', romfs, '--output', out, '--python', found['python'],
-             '--mods', mods_root(program)], log, env=build_env(found))
+             '--mods', mods_root(program)], log, env=build_env(found), progress=_cpu_progress(program))
         record_code_patches(program, code_patches(settings, program, regenerate=False, log=log)[0])
 
 
@@ -721,7 +804,8 @@ def step_shaders(settings, log):
             shutil.rmtree(work)  # ours; translate refuses a used work directory
         common = ['--config', PROGRAMS[program][0], '--work', work]
         tool = [found['python'], ROOT / 'tools/bayonetta3_shaders.py']
-        run(tool + ['extract', '--game', game, '--decoder', found['decoder']] + common, log, env=env)
+        prog = _shader_progress(program)
+        run(tool + ['extract', '--game', game, '--decoder', found['decoder']] + common, log, env=env, progress=prog)
         if found['harness']:  # a release's prebuilt translator: nothing to build, no .NET
             translator = ['--harness', found['harness']]
             run(tool + ['build'] + translator + common, log, env=env)
@@ -729,14 +813,14 @@ def step_shaders(settings, log):
             translator = ['--dotnet', found['dotnet']]
             run(tool + ['build', '--dotnet', found['dotnet'], '--ryu-shader', ryu / 'src/Ryujinx.Graphics.Shader',
                         '--ryu-lib', ryu / 'src/Ryujinx.Graphics.Shader/bin/Release/net10.0'] + common, log, env=env)
-        run(tool + ['translate', *translator, '--spirv-val', found['spirv_val']] + common, log, env=env)
+        run(tool + ['translate', *translator, '--spirv-val', found['spirv_val']] + common, log, env=env, progress=prog)
         cflags, ldflags = linux_flags(found)
         extra = [f'--cxx-flag={f}' for f in cflags + ldflags]
         run(tool + ['verify', '--cxx', found['cxx'], *extra, '--spirv-val', found['spirv_val']] + common,
-            log, env=env)
+            log, env=env, progress=prog)
         if published.exists():
             shutil.rmtree(published)
-        run(tool + ['publish', '--publish-dir', published] + common, log, env=env)
+        run(tool + ['publish', '--publish-dir', published] + common, log, env=env, progress=prog)
 
 
 ANDROID_MODULES = ('main', 'subsdk0', 'sdk')
@@ -768,7 +852,8 @@ def build_android(found, log, jobs):
     def compile_one(item):
         module, src, obj = item
         part = obj.with_suffix('.o.part')
-        r = subprocess.run([str(c) for c in common + ['-I', gen / module, '-c', src, '-o', part]],
+        opt = ['-O0'] if src.name == 'table.cpp' else []
+        r = subprocess.run([str(c) for c in common + opt + ['-I', gen / module, '-c', src, '-o', part]],
                            capture_output=True, text=True)
         if r.returncode:
             return f'{src.name}: {r.stderr[-2000:]}'
@@ -794,11 +879,36 @@ def build_android(found, log, jobs):
     say('build: linking libbayonetta3.so')
     run([found['cxx'], *cflags, '-shared', '-o', lib, '-Wl,--whole-archive', found['runtime'] / 'libbayonetta3.a',
          '-Wl,--no-whole-archive', f'@{rsp}', '-landroid', '-llog', '-laaudio', '-lmediandk', *ldflags,
-         '-u', 'ANativeActivity_onCreate', '-Wl,-z,max-page-size=16384', '-Wl,--strip-debug'], log)
+         '-u', 'ANativeActivity_onCreate', '-Wl,-z,max-page-size=16384', '-Wl,-Bsymbolic-functions',
+         '-Wl,--strip-debug'], log)
     ANDROID_GAME.mkdir(parents=True, exist_ok=True)
     part = ANDROID_GAME / 'libbayonetta3.so.part'
     shutil.copyfile(lib, part)
     os.replace(part, ANDROID_GAME / 'libbayonetta3.so')
+
+
+def can_run_shaders_beside(mem_gb=None):
+    """Run shaders beside cpu/build only on hosts with >= 16 GB RAM (unless B3_SERIAL=1), so Ninja + .NET
+    ShaderHarness do not oversubscribe memory and thrash swap on 8-12 GB PCs (Issue #26)."""
+    if os.environ.get('B3_SERIAL') == '1':
+        return False
+    mem = memory_gb() if mem_gb is None else mem_gb
+    return mem >= 16
+
+
+def build_jobs(jobs=0, cores=None, mem_gb=None, shaders_running=False):
+    """Parallel compile jobs for step_build: explicit --jobs wins, else capped by available RAM (~1.5 GB per job
+    above a 4 GB OS headroom) so Ninja does not default to cores+2 and thrash swap. Reserves cores while parallel
+    shader translation is active."""
+    if jobs and jobs > 0:
+        return int(jobs)
+    n = cores if cores is not None else (os.cpu_count() or 2)
+    mem = memory_gb() if mem_gb is None else mem_gb
+    if mem and mem > 0:
+        n = min(n, max(1, int((mem - 4) // 1.5)))
+    if shaders_running and n > 2:
+        n = max(1, n - max(1, min(4, n // 4)))
+    return max(1, n)
 
 
 def step_build(settings, log, jobs):
@@ -807,9 +917,10 @@ def step_build(settings, log, jobs):
         build_android(found, log, jobs)
         return
     env = build_env(found)
+    parallel = build_jobs(jobs)
     for program in programs(settings):
         build = WIN / 'build' / program
-        say(f'build: {PROGRAMS[program][1]}{EXE} (the generated code: 10-30 minutes the first time)')
+        say(f'build: {PROGRAMS[program][1]}{EXE} ({parallel} jobs; the generated code: 10-30 minutes the first time)')
         if not (build / 'build.ninja').exists():
             args = [found['cmake'], '-S', ROOT, '-B', build, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
                     f'-DNX_GAME={PROGRAMS[program][1]}', f'-DNX_GEN_DIR={(WIN / "cpu" / program / "gen").as_posix()}',
@@ -825,8 +936,8 @@ def step_build(settings, log, jobs):
                 if found.get('sdl3'):
                     args.append(f'-DCMAKE_PREFIX_PATH={found["sdl3"]}')
             run(args, log, env=env)
-        run([found['cmake'], '--build', build, '--target', PROGRAMS[program][1]] +
-            (['--parallel', str(jobs)] if jobs else []), log, env=env)
+        run([found['cmake'], '--build', build, '--target', PROGRAMS[program][1], '--parallel', str(parallel)],
+            log, env=env, progress=_build_progress(program))
         if WINDOWS:
             runtime = found['cxx'].parent.parent / TRIPLET / 'bin'  # the target's own (bin/ holds the host's)
             for dll in ('libc++.dll', 'libunwind.dll'):  # llvm-mingw's C++ runtime
@@ -943,11 +1054,10 @@ def setup(a):
         say(f'{step}: done in {round(time.time() - started)} s')
 
     # The shaders need only the game's files, not the generated code: when both are to be made they run side by
-    # side (the shaders in a thread, with their own log), and the link step waits for both. B3_SERIAL=1, or a machine
-    # under 6 GB of memory, keeps the old order.
+    # side on >= 16 GB machines (the shaders in a thread, with their own log), and the link step waits for both.
+    # B3_SERIAL=1, or a machine under 16 GB of memory, keeps them serial to avoid swap thrashing.
     beside = None
-    if 'cpu' in pending and 'shaders' in pending and os.environ.get('B3_SERIAL') != '1' and memory_gb() >= 6:
-        import threading
+    if 'cpu' in pending and 'shaders' in pending and can_run_shaders_beside():
         beside = {'log': log.with_name(log.stem + '-shaders.log'), 'error': None}
 
         def shaders_beside():
@@ -979,7 +1089,9 @@ def setup(a):
         started = time.time()
         try:
             if step == 'build':
-                step_build(settings, log, a.jobs)
+                step_jobs = (a.jobs if (a.jobs or ANDROID)
+                             else build_jobs(0, shaders_running=bool(beside and beside['thread'].is_alive())))
+                step_build(settings, log, step_jobs)
             else:
                 globals()[f'step_{step}'](settings, log)
         except BaseException:

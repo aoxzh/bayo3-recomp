@@ -5,6 +5,7 @@
 // before any transfer.
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <map>
@@ -245,6 +246,51 @@ void bind_vertices(VkCommandBuffer cb, uint32_t used_mask, const Upload* vertex,
         g_state_set++;
     }
     flush();
+}
+
+// Sanitize viewport values before vkCmdSetViewport: non-finite depth bounds or out-of-range coordinates can
+// trigger VK_ERROR_DEVICE_LOST or validation failures on strict drivers. Preserves negative height (origin == 1).
+VkViewport sanitize_viewport(VkViewport vp, VkExtent2D extent) {
+    if (!std::isfinite(vp.minDepth)) vp.minDepth = 0.0f;
+    if (!std::isfinite(vp.maxDepth)) vp.maxDepth = 1.0f;
+    if (!vk_depth_range_unrestricted()) {
+        vp.minDepth = std::clamp(vp.minDepth, 0.0f, 1.0f);
+        vp.maxDepth = std::clamp(vp.maxDepth, 0.0f, 1.0f);
+    }
+    const float fallback_w = extent.width ? float(extent.width) : 1.0f;
+    const float fallback_h = extent.height ? float(extent.height) : 1.0f;
+    if (!std::isfinite(vp.x) || !std::isfinite(vp.y) || !std::isfinite(vp.width) || !std::isfinite(vp.height)) {
+        vp.x = 0.0f;
+        vp.y = 0.0f;
+        vp.width = fallback_w;
+        vp.height = fallback_h;
+    }
+    if (vp.width < 0.0f) vp.x += vp.width, vp.width = -vp.width;
+    if (vp.width <= 0.0f) vp.width = 1.0f;  // VUID-VkViewport-width-01770: width must be > 0.0
+    const VkPhysicalDeviceLimits& lim = device_properties().limits;
+    if (lim.maxViewportDimensions[0] > 0)
+        vp.width = std::min(vp.width, float(lim.maxViewportDimensions[0]));
+    if (lim.maxViewportDimensions[1] > 0) {
+        const float max_h = float(lim.maxViewportDimensions[1]);
+        vp.height = std::clamp(vp.height, -max_h, max_h);
+    }
+    if (lim.viewportBoundsRange[0] < lim.viewportBoundsRange[1]) {
+        const float lo = lim.viewportBoundsRange[0];
+        const float hi = lim.viewportBoundsRange[1];
+        vp.x = std::clamp(vp.x, lo, hi);
+        if (vp.x + vp.width > hi) {
+            if (hi - vp.x >= 1.0f) {
+                vp.width = hi - vp.x;
+            } else {
+                vp.width = 1.0f;
+                vp.x = std::max(lo, hi - 1.0f);
+            }
+        }
+        vp.y = std::clamp(vp.y, lo, hi);
+        if (vp.y + vp.height > hi) vp.height = hi - vp.y;
+        if (vp.y + vp.height < lo) vp.height = lo - vp.y;
+    }
+    return vp;
 }
 
 // Viewport, scissor, blend constants and the rasterizer's dynamic state (every pipeline declares them dynamic).
@@ -864,7 +910,7 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
         }
         if (g_state.has_scissor) uw_span(sc_x, sc_w, g_pass_extent.width);
     }
-    vp = window_viewport(vp, key.window_origin);
+    vp = sanitize_viewport(window_viewport(vp, key.window_origin), g_pass_extent);
     const VkRect2D sc = window_scissor(sc_x, sc_y, sc_w, sc_h, g_pass_extent);
     {
         PhaseScope p(kPState);  // set_dynamic: viewport, scissor, blend constants, raster (depth bias, stencil)

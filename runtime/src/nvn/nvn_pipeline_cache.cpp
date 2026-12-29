@@ -1,4 +1,4 @@
-// A VkPipelineCache kept on disk (<data root>/pipelines_<vendor>_<device>.bin), and the cost of what the replay
+// A VkPipelineCache kept on disk (<data root>/pipelines_<vendor>_<device>_<uuid>.bin), and the cost of what the replay
 // creates on the fly. Pipelines are compiled the first time a draw needs them, potentially causing stutter.
 // The driver checks the cache header itself (vendor, device, driver build): a stale file is ignored. Saved every
 // 20 windows when it grew. The save itself is off the render thread: the render thread only snapshots the
@@ -30,6 +30,7 @@ VkPipelineCache g_cache = VK_NULL_HANDLE;
 bool g_tried = false;
 std::atomic<size_t> g_saved_size{0};
 std::string g_path;
+std::string g_keys_path;
 uint64_t g_alias = 0, g_modules = 0, g_module_ns = 0, g_astc = 0, g_astc_ns = 0;
 std::atomic<uint64_t> g_pipelines{0}, g_pipeline_ns{0}, g_worker_pipelines{0}, g_worker_ns{0};  // also counted from the compile worker threads
 uint64_t g_waited = 0, g_waited_ns = 0, g_skipped = 0, g_prewarmed = 0;
@@ -139,9 +140,18 @@ VkPipelineCache pipeline_cache() {
     if (const char* e = std::getenv("NX_PIPELINE_CACHE"); e && e[0] == '0') return VK_NULL_HANDLE;
     VkPhysicalDeviceProperties p{};
     p_vkGetPhysicalDeviceProperties(vk_physical(), &p);
-    char name[64];
-    std::snprintf(name, sizeof name, "/pipelines_%04x_%04x.bin", p.vendorID, p.deviceID);
+    // Include pipelineCacheUUID so GPU driver OTA updates never load or overwrite an older driver's opaque cache.
+    char uuid[VK_UUID_SIZE * 2 + 1];
+    for (size_t i = 0; i < VK_UUID_SIZE; ++i)
+        std::snprintf(uuid + i * 2, 3, "%02x", unsigned(p.pipelineCacheUUID[i]));
+    char name[96];
+    std::snprintf(name, sizeof name, "/pipelines_%04x_%04x_%s.bin", p.vendorID, p.deviceID, uuid);
     g_path = plat::data_root() + name;
+    // .keys stores driver-agnostic shader hashes + PipelineKey records: keep it per vendor/device so driver updates
+    // still prewarm pipelines into the fresh UUID-scoped driver cache.
+    char keys_name[64];
+    std::snprintf(keys_name, sizeof keys_name, "/pipelines_%04x_%04x.keys", p.vendorID, p.deviceID);
+    g_keys_path = plat::data_root() + keys_name;
     std::vector<uint8_t> data;
     if (FILE* f = plat::fopen_utf8(g_path, "rb")) {
         plat::fseek64(f, 0, SEEK_END);
@@ -198,12 +208,12 @@ void note_pipeline_waited(uint64_t ns) { g_waited++, g_waited_ns += ns; }
 void note_pipeline_skipped() { g_skipped++; }
 void note_pipeline_prewarmed() { g_prewarmed++; }
 
-// ---- the keys of earlier sessions (<cache path minus .bin>.keys) ---------------------------------------------------
+// ---- the keys of earlier sessions (<data root>/pipelines_<vendor>_<device>.keys) -----------------------------------
 // Header {magic, sizeof(WarmRec)} then WarmRec records. A file of another layout is ignored (and rewritten).
 
 static std::string keys_path() {
-    pipeline_cache();  // sets g_path
-    return (g_path.size() > 4 ? g_path.substr(0, g_path.size() - 4) : g_path) + ".keys";
+    pipeline_cache();  // sets g_keys_path
+    return g_keys_path;
 }
 
 static uint64_t rec_hash(const WarmRec& r) { return hash_bytes(reinterpret_cast<const unsigned char*>(&r), sizeof r); }

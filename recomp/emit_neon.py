@@ -207,7 +207,10 @@ class NeonOps:
 
     def i_sqdmulh(self, f, i, ops):
         bits = self.vinfo(ops[0])[0]
-        return self.v_bin(i, ops, f"nx::sat<int{bits}_t>((int64_t(a) * int64_t(b) * 2) >> {bits})", signed=True)
+        # 2ab overflows signed int64 only for MIN * MIN (32-bit lanes), which saturates to MAX.
+        return self.v_bin(i, ops, f"(int64_t(a) * int64_t(b) == (int64_t(1) << {2 * bits - 2})) ? int{bits}_t(~0ull >> {65 - bits}) : "
+                                  f"nx::sat<int{bits}_t>((int64_t(a) * int64_t(b) * 2) >> {bits})",
+                          signed=True)
 
     def i_sshl(self, f, i, ops):
         bits = self.vinfo(ops[0])[0]

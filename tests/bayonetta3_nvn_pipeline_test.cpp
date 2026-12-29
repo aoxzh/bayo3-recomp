@@ -96,7 +96,10 @@ void log(const char* fmt, ...) {
 [[noreturn]] void fatal(const char*, ...) { std::_Exit(86); }
 bool strict_runtime() { return std::getenv("TEST_DIAGNOSTIC") == nullptr; }
 }
-namespace nx::plat { uint64_t monotonic_ns() { return 0; } }
+namespace nx::plat {
+uint64_t monotonic_ns() { return 0; }
+void start_thread(ThreadFn fn, void* arg, size_t) { std::thread(fn, arg).detach(); }
+}
 namespace nx::vk {
 PFN_vkCreateShaderModule p_vkCreateShaderModule = create_module;
 PFN_vkCreateDescriptorSetLayout p_vkCreateDescriptorSetLayout = create_set_layout;
@@ -119,6 +122,8 @@ const ExtendedDynamicCommands& vk_extended_dynamic_commands() {
     return commands;
 }
 const VkPhysicalDeviceFeatures& vk_features() { return features; }
+uint32_t vk_subgroup_supported_stages() { return VK_SHADER_STAGE_ALL; }
+bool vk_has_fragment_shader_interlock() { return true; }
 VkPipelineCache pipeline_cache() { return {}; }
 void note_module_created(uint64_t) {}
 void note_pipeline_created(uint64_t, bool) {}
@@ -132,8 +137,14 @@ const ShaderInfo* shader_by_hash(const std::string& hash) {
     return warm_shader && warm_shader->hash == hash ? warm_shader : nullptr;
 }
 bool patch_ufloat_outputs(const std::vector<uint32_t>&, uint32_t, std::vector<uint32_t>&) { return false; }
+bool sanitize_spirv_capabilities(const std::vector<uint32_t>&, const SpirvSanitizeCaps&, std::vector<uint32_t>&,
+                                 SpirvSanitizeStats*) {
+    return false;
+}
 float uw_factor() { return 1; }
+bool uw_frag_on() { return false; }
 bool patch_x_scale(const std::vector<uint32_t>&, std::vector<uint32_t>&) { return false; }
+bool patch_fragcoord_x(const std::vector<uint32_t>&, std::vector<uint32_t>&) { return false; }
 std::vector<uint32_t> patched_spirv(const ShaderInfo*, const uint8_t*, uint32_t, bool* patched) {
     *patched = false; return source;
 }

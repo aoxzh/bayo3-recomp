@@ -25,9 +25,12 @@ struct Endpoints {
 int endpoint8(const Endpoints& e, int i, int c) { return (e.q[i][c] << 1) | e.p[i]; }
 
 // The best 7-bit value and p-bit for an 8-bit endpoint colour (one p-bit shared by its four channels).
+// When alpha rounds to 0, keep p-bit 0 so fully transparent endpoints (especially clear white 255,255,255,0, where
+// pb=1 would have error 1 vs 3) stay alpha 0 instead of rounding up to 1.
 void quantize(const float c[4], int q[4], int& p) {
+    const int max_pb = std::lround(std::clamp(c[3], 0.0f, 255.0f)) == 0 ? 0 : 1;
     int best_err = 1 << 30;
-    for (int pb = 0; pb < 2; pb++) {
+    for (int pb = 0; pb <= max_pb; pb++) {
         int err = 0, qq[4];
         for (int k = 0; k < 4; k++) {
             int v = int(std::lround((c[k] - pb) / 2.0f));

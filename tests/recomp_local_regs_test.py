@@ -11,6 +11,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from recomp import __main__ as recomp_main
 from recomp import emit
 
 
@@ -110,9 +111,16 @@ def _build_image():
         0x1E212000,  # 0x90: fcmp s0, s1
         0xD65F03C0,  # 0x94: ret
     ]
-    all_insns = fn0 + fn1 + fn2 + fn3
+    # fn4 @ 0x98: sqdmulh 32-bit and 16-bit lanes (INT32_MIN * INT32_MIN must saturate to INT32_MAX without UB).
+    fn4 = [
+        0x4EA2B420,  # 0x98: sqdmulh v0.4s, v1.4s, v2.4s
+        0x4E64B463,  # 0x9C: sqdmulh v3.8h, v3.8h, v4.8h  (Rd=3, Rn=3, Rm=4 -> verify below: Rn=3<<5, Rm=4<<16, Rd=3)
+        0xD65F03C0,  # 0xA0: ret
+        0xD503201F,  # 0xA4: nop
+    ]
+    all_insns = fn0 + fn1 + fn2 + fn3 + fn4
     raw = struct.pack(f"<{len(all_insns)}I", *all_insns)
-    return raw, [_Fn(0x00, 0x3C), _Fn(0x40, 0x4C), _Fn(0x50, 0x8C), _Fn(0x90, 0x98)]
+    return raw, [_Fn(0x00, 0x3C), _Fn(0x40, 0x4C), _Fn(0x50, 0x8C), _Fn(0x90, 0x98), _Fn(0x98, 0xA4)]
 
 
 def main():
@@ -124,12 +132,45 @@ def main():
     loc_f1 = e_loc.function(fns[1])
     loc_f2 = e_loc.function(fns[2])
     loc_f3 = e_loc.function(fns[3])
+    loc_f4 = e_loc.function(fns[4])
 
     e_ref = emit.Emitter(an, prefix="ref", local_regs=False)
     ref_f0 = e_ref.function(fns[0])
     ref_f1 = e_ref.function(fns[1])
     ref_f2 = e_ref.function(fns[2])
     ref_f3 = e_ref.function(fns[3])
+    ref_f4 = e_ref.function(fns[4])
+
+    # Mega-function cutoffs: exceeding max_insns or max_calls disables local_regs (Issue #26 compile cliff).
+    e_cap_insns = emit.Emitter(an, prefix="capi", local_regs=True, local_regs_max_insns=5, local_regs_max_calls=300)
+    capi_f0 = e_cap_insns.function(fns[0])  # 15 insns > 5 -> local_regs disabled
+    capi_f1 = e_cap_insns.function(fns[1])  # 3 insns <= 5 -> local_regs enabled
+    assert "uint64_t rx0 = c.x[0]" not in capi_f0 and "/*FL*/" not in capi_f0 and "/*RL*/" not in capi_f0, capi_f0
+    assert "uint64_t rx0 = c.x[0]" in capi_f1, capi_f1
+
+    e_cap_calls = emit.Emitter(an, prefix="capc", local_regs=True, local_regs_max_insns=2000, local_regs_max_calls=0)
+    # 0 disables call limit; test with max_calls=1 vs 2 calls (fn0 has 1 call -> enabled, while a 2-call limit check):
+    e_cap_calls_strict = emit.Emitter(an, prefix="capc", local_regs=True, local_regs_max_insns=2000, local_regs_max_calls=1)
+    assert "uint64_t rx0 = c.x[0]" in e_cap_calls.function(fns[0])
+    assert "uint64_t rx0 = c.x[0]" in e_cap_calls_strict.function(fns[0])
+    # Build a synthetic 2-call function to verify call-count cutoff disables local_regs:
+    two_call_raw = struct.pack("<IIII", 0x94000001, 0x94000000, 0xD65F03C0, 0xD65F03C0)
+    two_call_fns = [_Fn(0x00, 0x0C), _Fn(0x0C, 0x10)]
+    e_two = emit.Emitter(_An(two_call_raw, two_call_fns), prefix="tc", local_regs=True,
+                         local_regs_max_insns=2000, local_regs_max_calls=1)
+    tc_f0 = e_two.function(two_call_fns[0])
+    assert "uint64_t rx30 = c.x[30]" not in tc_f0 and "/*FL*/" not in tc_f0 and "/*RL*/" not in tc_f0, tc_f0
+
+    # Per-file minimal forward declarations (recomp/__main__.py): only directly called known module funcs are declared.
+    known = {e_loc.fn(fn.start) for fn in fns}
+    decls_f0 = recomp_main.referenced_decls(loc_f0, known, "loc")
+    assert decls_f0 == "void loc_00000040(nx::CPU& c);\n", decls_f0
+    assert recomp_main.referenced_decls(loc_f1, known, "loc") == ""
+    assert "loc_00000000" not in decls_f0 and "loc_00000050" not in decls_f0
+
+    # sqdmulh must guard INT32_MIN * INT32_MIN signed overflow.
+    assert "int64_t(1) << 62" in loc_f4, loc_f4
+    assert "int64_t(1) << 30" in loc_f4, loc_f4
 
     # Static checks on emitted code:
     assert "uint64_t rx0 = c.x[0]" in loc_f0, loc_f0
@@ -181,17 +222,19 @@ void unimpl(CPU&, uint64_t, const char*) {{ std::abort(); }}
 void svc(CPU&, uint32_t, uint64_t) {{ std::abort(); }}
 }}
 
-void loc_00000040(nx::CPU& NX_RESTRICT c);
-void ref_00000040(nx::CPU& NX_RESTRICT c);
+{decls_f0}
+{recomp_main.referenced_decls(ref_f0, {e_ref.fn(fn.start) for fn in fns}, "ref")}
 
 {loc_f0}
 {loc_f1}
 {loc_f2}
 {loc_f3}
+{loc_f4}
 {ref_f0}
 {ref_f1}
 {ref_f2}
 {ref_f3}
+{ref_f4}
 
 int main() {{
     uint64_t buf_loc[8] = {{10, 20, 30, 40, 50, 60, 70, 80}};
@@ -262,6 +305,30 @@ int main() {{
         ref_00000090(fr);
         assert(fl.nf == 1 && fl.zf == 0 && fl.cf == 0 && fl.vf == 0);
         assert(fl.nf == fr.nf && fl.zf == fr.zf && fl.cf == fr.cf && fl.vf == fr.vf);
+    }}
+    // fn4: sqdmulh INT32_MIN * INT32_MIN and INT16_MIN * INT16_MIN must saturate to MAX without UB.
+    {{
+        nx::CPU sl{{}}, sr{{}};
+        sl.v[1].s32[0] = sr.v[1].s32[0] = INT32_MIN;
+        sl.v[2].s32[0] = sr.v[2].s32[0] = INT32_MIN;
+        sl.v[1].s32[1] = sr.v[1].s32[1] = INT32_MIN;
+        sl.v[2].s32[1] = sr.v[2].s32[1] = INT32_MAX;
+        sl.v[1].s32[2] = sr.v[1].s32[2] = 0x40000000;
+        sl.v[2].s32[2] = sr.v[2].s32[2] = 0x40000000;
+        sl.v[1].s32[3] = sr.v[1].s32[3] = -0x40000000;
+        sl.v[2].s32[3] = sr.v[2].s32[3] = 0x40000000;
+        sl.v[3].s16[0] = sr.v[3].s16[0] = INT16_MIN;
+        sl.v[4].s16[0] = sr.v[4].s16[0] = INT16_MIN;
+        sl.v[3].s16[1] = sr.v[3].s16[1] = 0x4000;
+        sl.v[4].s16[1] = sr.v[4].s16[1] = 0x4000;
+        loc_00000098(sl);
+        ref_00000098(sr);
+        assert(sl.v[0].s32[0] == INT32_MAX && sr.v[0].s32[0] == INT32_MAX);
+        assert(sl.v[0].s32[1] == -INT32_MAX && sr.v[0].s32[1] == -INT32_MAX);
+        assert(sl.v[0].s32[2] == 0x20000000 && sr.v[0].s32[2] == 0x20000000);
+        assert(sl.v[0].s32[3] == -0x20000000 && sr.v[0].s32[3] == -0x20000000);
+        assert(sl.v[3].s16[0] == INT16_MAX && sr.v[3].s16[0] == INT16_MAX);
+        assert(sl.v[3].s16[1] == 0x2000 && sr.v[3].s16[1] == 0x2000);
     }}
     std::puts("recomp local regs: OK");
     return 0;

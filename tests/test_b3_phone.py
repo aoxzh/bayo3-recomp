@@ -71,6 +71,29 @@ def main():
           'an Adreno 6xx below 640 is below the minimum')
     below, weak = rules(8_000_000_000, 3_000_000, 0x403000, 'Mali-G715 MC7')
     check(not below and weak == ['Mali-G715 MC7: not tested yet'], 'a newer Mali is untested, not refused')
+    for gpu in ('Mali-G1-Ultra MC12', 'Mali-G1-Premium', 'Mali-G2-Ultra-NX MC12', 'Immortalis-G925 MC12'):
+        below, weak = rules(12_000_000_000, 3_600_000, 0x403000, gpu)
+        check(not below and weak == [f'{gpu}: not tested yet'],
+              f'Arm 5th-Gen / flagship Mali {gpu} is untested, not refused: below={below} weak={weak}')
+    # phone_spec() sysfs fallback when SurfaceFlinger prints no GLES line.
+    class FakeSpecPhone:
+        def __init__(self, gpuinfo):
+            self.gpuinfo = gpuinfo
+        def shell(self, command, check=True):
+            if '/proc/meminfo' in command:
+                return 'MemTotal:       12000000 kB\n'
+            if 'cpuinfo_max_freq' in command:
+                return '3600000\n'
+            if 'pm list features' in command:
+                return 'feature:android.hardware.vulkan.version=4206592\n'
+            if 'mali0/device/gpuinfo' in command:
+                return self.gpuinfo
+            return ''
+    for raw, want_gpu in (('Mali-G1-Ultra 12 cores 0x14800000\n', 'Mali-G1-Ultra'),
+                          ('Immortalis-G925 12 cores 0x13800000\n', 'Immortalis-G925')):
+        (below, weak), gpu = b3_phone.phone_spec(FakeSpecPhone(raw))
+        check(gpu == want_gpu and not below and weak == [f'{want_gpu}: not tested yet'],
+              f'phone_spec({raw.strip()}): gpu={gpu!r} below={below} weak={weak}')
     check(rules(0, 0, 0, '') == ([], []), 'nothing read: nothing refused')
     for gpu, want in (('Mali-G76 MP10', 'below'), ('Mali-G52 MC2', 'below'), ('Mali-G78 MP20', 'weak'),
                       ('Mali-G68 MC4', 'weak'), ('Immortalis-G720 MC12', 'weak'), ('Maleoon 910', 'below'),

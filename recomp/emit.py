@@ -128,10 +128,15 @@ _RE_FL_CALL = re.compile(r"\b(nx::(?:adds64|adds32|subs64|subs32|logic64|logic32
 _RE_FL_WRITE = re.compile(r"\bnx::(?:adds64|adds32|subs64|subs32|logic64|logic32|set_nzcv|fcmp(?:<\w+>)?)\(\s*c\b")
 _FL = "/*FL*/"
 _RL = "/*RL*/"
+# Mega-functions with thousands of instructions or hundreds of call sites blow up LLVM's -O2 compile time
+# and RAM when local_regs expands register flush/reload around every call (e.g. main_00D20340 in code_275.cpp:
+# 18,208 insns / 4,548 calls jumped from 6.5s / 267 MB to 114s / 740 MB). Skip local_regs above these cutoffs.
+LOCAL_REGS_MAX_INSNS = 2000
+LOCAL_REGS_MAX_CALLS = 300
 
 
 class Emitter(ExtOps, VecLdSt, IntOps, FpOps, NeonOps, NeonWideOps):
-    def __init__(self, an, prefix="sub", local_regs=None):
+    def __init__(self, an, prefix="sub", local_regs=None, local_regs_max_insns=None, local_regs_max_calls=None):
         self.an = an
         self.m = an.module
         self.cs = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM)
@@ -144,6 +149,14 @@ class Emitter(ExtOps, VecLdSt, IntOps, FpOps, NeonOps, NeonWideOps):
         if local_regs is None:
             local_regs = os.environ.get("NX_LOCAL_REGS", "1") != "0"
         self.local_regs = bool(local_regs)
+        if local_regs_max_insns is None:
+            raw = os.environ.get("NX_LOCAL_REGS_MAX_INSNS", "")
+            local_regs_max_insns = int(raw) if raw.isdigit() else LOCAL_REGS_MAX_INSNS
+        if local_regs_max_calls is None:
+            raw = os.environ.get("NX_LOCAL_REGS_MAX_CALLS", "")
+            local_regs_max_calls = int(raw) if raw.isdigit() else LOCAL_REGS_MAX_CALLS
+        self.local_regs_max_insns = int(local_regs_max_insns)
+        self.local_regs_max_calls = int(local_regs_max_calls)
         self.unhandled = collections.Counter()
         self.handled = 0
 
@@ -267,7 +280,11 @@ class Emitter(ExtOps, VecLdSt, IntOps, FpOps, NeonOps, NeonWideOps):
             last_term = i.mnemonic in ("b", "br", "ret", "udf", "brk") or stmt.endswith("return; }")
         out = [f"void {self.fn(f.start)}(nx::CPU& NX_RESTRICT c) {{"]
         sj = self.setjmp_sites
-        use_local = (self.local_regs and not sj and f.start not in self.trace_sp
+        n_insns = (f.end - f.start) // 4
+        n_calls = sum(1 for _, stmt, _ in body if _RL in stmt or (_FL in stmt and "(c" in stmt))
+        too_big = ((self.local_regs_max_insns > 0 and n_insns > self.local_regs_max_insns)
+                   or (self.local_regs_max_calls > 0 and n_calls > self.local_regs_max_calls))
+        use_local = (self.local_regs and not sj and not too_big and f.start not in self.trace_sp
                      and not (self.prefix == "main" and f.start in b3_hooks.NO_LOCAL_FUNCTIONS))
         flush_s = ""
         reload_s = ""

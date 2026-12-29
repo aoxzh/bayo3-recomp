@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <climits>
 #include <cstdio>
 #include <cmath>
 #include <cstring>
@@ -50,6 +51,10 @@
 #ifndef MAP_FIXED_NOREPLACE
 #define MAP_FIXED_NOREPLACE 0x100000
 #endif
+
+namespace nx::nvn {
+void pipeline_cache_flush();  // nvn_pipeline_cache.cpp; the platform's normal exit path calls it
+}
 
 namespace nx {
 void boot();
@@ -78,14 +83,36 @@ bool reserve(uint64_t addr, uint64_t size) {
     return true;
 }
 
+static uint64_t host_page_size() {
+    static const uint64_t page = [] {
+        long p = sysconf(_SC_PAGESIZE);
+        return p > 0 ? uint64_t(p) : 4096ull;
+    }();
+    return page;
+}
+
 bool commit(uint64_t addr, uint64_t size) {
-    uint64_t a = addr & ~0xFFFull, e = (addr + size + 0xFFF) & ~0xFFFull;
+    if (!size) return true;
+    const uint64_t mask = host_page_size() - 1;
+    uint64_t a = addr & ~mask, e = (addr + size + mask) & ~mask;
     return mprotect(reinterpret_cast<void*>(a), e - a, PROT_READ | PROT_WRITE) == 0;
 }
 
+// The guest frees 4 KiB pages; Android 15+ devices can run a 16 KiB host kernel, where mprotect(PROT_NONE) on a
+// 4 KiB address fails with EINVAL or takes live sibling 4 KiB guest pages with it. Only whole host pages are released
+// with MADV_DONTNEED + PROT_NONE; freed subpages sharing a host page with live data are zeroed instead.
 void decommit(uint64_t addr, uint64_t size) {
-    madvise(reinterpret_cast<void*>(addr), size, MADV_DONTNEED);
-    mprotect(reinterpret_cast<void*>(addr), size, PROT_NONE);
+    if (!size) return;
+    const uint64_t page = host_page_size();
+    const uint64_t lo = (addr + page - 1) & ~(page - 1), hi = (addr + size) & ~(page - 1);
+    if (lo >= hi) {
+        std::memset(reinterpret_cast<void*>(addr), 0, size);
+        return;
+    }
+    if (addr < lo) std::memset(reinterpret_cast<void*>(addr), 0, lo - addr);
+    if (hi < addr + size) std::memset(reinterpret_cast<void*>(hi), 0, addr + size - hi);
+    madvise(reinterpret_cast<void*>(lo), hi - lo, MADV_DONTNEED);
+    mprotect(reinterpret_cast<void*>(lo), hi - lo, PROT_NONE);
 }
 
 // ---- threads and time -----------------------------------------------------------------------------------------
@@ -105,7 +132,8 @@ static void* thread_entry(void* p) {
 void start_thread(ThreadFn fn, void* arg, size_t stack_size) {
     pthread_attr_t a;
     pthread_attr_init(&a);
-    pthread_attr_setstacksize(&a, stack_size);
+    const size_t mask = size_t(host_page_size()) - 1;
+    pthread_attr_setstacksize(&a, std::max<size_t>((stack_size + mask) & ~mask, PTHREAD_STACK_MIN));
     pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
     pthread_t t;
     pthread_create(&t, &a, thread_entry, new ThreadStart{fn, arg});
@@ -114,6 +142,7 @@ void start_thread(ThreadFn fn, void* arg, size_t stack_size) {
 
 void exit_thread() { pthread_exit(nullptr); }
 void exit_process(int code) {
+    nx::nvn::pipeline_cache_flush();  // the cache writer runs on its own thread; do not drop this scene's pipelines
     nx::log_flush();  // the logger writes on its own thread
     _exit(code);
 }
@@ -362,7 +391,9 @@ float default_render_scale() {
             std::sscanf(name.c_str() + (name.find("Adreno") != std::string::npos ? name.find("Adreno") : name.size()),
                         "Adreno (TM) %d", &adreno);
             if (auto m = name.find("Mali-G"); m != std::string::npos) std::sscanf(name.c_str() + m, "Mali-G%d", &mali);
-            if (adreno >= 700 || mali >= 710 || name.find("Immortalis") != std::string::npos ||
+            // Arm 5th-Gen GPUs use single-digit G1/G2 names (e.g. Mali-G1-Ultra, Mali-G2-Ultra-NX).
+            const bool mali_5th = mali > 0 && mali < 10;
+            if (adreno >= 700 || mali_5th || mali >= 710 || name.find("Immortalis") != std::string::npos ||
                 name.find("Xclipse") != std::string::npos)
                 s = 1.0f;
             else if (adreno >= 610 || mali >= 76)
@@ -696,10 +727,7 @@ extern "C" void android_main(android_app* app) {
             android_poll_source* src;
             while (ALooper_pollOnce(100, nullptr, &events, reinterpret_cast<void**>(&src)) >= 0) {
                 if (src) src->process(app, src);
-                if (app->destroyRequested) {
-                    nx::log_flush();
-                    _exit(0);
-                }
+                if (app->destroyRequested) nx::plat::exit_process(0);
             }
         }
     }
@@ -762,10 +790,7 @@ extern "C" void android_main(android_app* app) {
         android_poll_source* src;
         while (ALooper_pollOnce(started ? 0 : 50, nullptr, &events, reinterpret_cast<void**>(&src)) >= 0) {
             if (src) src->process(app, src);
-            if (app->destroyRequested) {
-                nx::log_flush();
-                _exit(0);
-            }
+            if (app->destroyRequested) nx::plat::exit_process(0);
         }
         if (!started && g_window) {
             started = true;

@@ -66,6 +66,31 @@ int main() {
         decode6(enc, dec);
         for (int i = 0; i < 64; i++) assert(std::abs(int(dec[i]) - int(b[i])) <= 1);
     }
+    // Clear white (255,255,255,0) must keep alpha 0: without the p-bit guard, pb=1 beats pb=0 (err 1 vs 3) and
+    // turns transparent white pixels into alpha=1. Check flat clear white and mixed clear-white/opaque blocks.
+    {
+        std::vector<uint8_t> flat(64);
+        for (int t = 0; t < 16; t++) flat[t * 4 + 0] = 255, flat[t * 4 + 1] = 255, flat[t * 4 + 2] = 255, flat[t * 4 + 3] = 0;
+        uint8_t enc[16], dec[64];
+        nx::nvn::bc7_encode_block(flat.data(), enc);
+        decode6(enc, dec);
+        for (int t = 0; t < 16; t++) assert(dec[t * 4 + 3] == 0);
+
+        std::vector<uint8_t> mixed = flat;
+        for (int t = 8; t < 16; t++) mixed[t * 4 + 3] = 255;
+        nx::nvn::bc7_encode_block(mixed.data(), enc);
+        decode6(enc, dec);
+        for (int t = 0; t < 8; t++) assert(dec[t * 4 + 3] == 0);
+        for (int t = 8; t < 16; t++) assert(dec[t * 4 + 3] == 255);
+
+        std::vector<uint8_t> colored = flat;
+        for (int t = 8; t < 16; t++)
+            colored[t * 4 + 0] = 200, colored[t * 4 + 1] = 100, colored[t * 4 + 2] = 50, colored[t * 4 + 3] = 255;
+        nx::nvn::bc7_encode_block(colored.data(), enc);
+        decode6(enc, dec);
+        for (int t = 0; t < 8; t++) assert(dec[t * 4 + 3] == 0);
+        for (int t = 8; t < 16; t++) assert(dec[t * 4 + 3] >= 254);
+    }
     // Two colours (text, masks): close to exact.
     double worst2 = 99;
     for (int k = 0; k < 500; k++) {

@@ -156,6 +156,25 @@ bool patch_alpha_test(const std::vector<uint32_t>& input, uint32_t compare, floa
 // (docs/archive/HDR-SCENE-2026-10-23.md §6). False when the module's shape is not one it can wrap.
 bool patch_ufloat_outputs(const std::vector<uint32_t>& input, uint32_t locations, std::vector<uint32_t>& output);
 
+// Device capabilities for SPIR-V capability/interface legalization (nvn_spirv_patch.cpp): strips unused
+// SPV_EXT_fragment_shader_interlock declarations, unused GroupNonUniform* capabilities on stages missing from
+// subgroup_supported_stages, and unused gl_PerVertex ClipDistance/CullDistance (plus TCS/TES PointSize) members
+// so strict Vulkan compilers such as ARM Mali accept the offline-translated shaders.
+struct SpirvSanitizeCaps {
+    uint32_t subgroup_supported_stages = ~0u;
+    bool fragment_shader_interlock = true;
+    bool clip_distance = true;
+    bool cull_distance = true;
+    bool tess_point_size = true;
+};
+struct SpirvSanitizeStats {
+    bool stripped_interlock = false;
+    bool stripped_subgroup_caps = false;
+    uint32_t stripped_per_vertex_members = 0;
+};
+bool sanitize_spirv_capabilities(const std::vector<uint32_t>& input, const SpirvSanitizeCaps& caps,
+                                 std::vector<uint32_t>& output, SpirvSanitizeStats* stats = nullptr);
+
 // ---- the harness's own record (private/wonder/spirv/results.tsv, column "resources") --------------------------------
 // The SPIR-V carries everything except where a storage buffer's address came from: the translator names storage
 // buffers by slot ("vp_s0"), not by their c[0] offset. The harness printed that offset in results.tsv, so the

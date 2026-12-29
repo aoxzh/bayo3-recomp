@@ -89,13 +89,6 @@ void start_thread(ThreadFn fn, void* arg, size_t stack_size) {
                  nullptr);
 }
 
-void exit_thread() { ExitThread(0); }
-void exit_process(int code) {
-    nx::nvn::pipeline_cache_flush();  // the cache writer runs on its own thread; do not drop this scene's pipelines
-    nx::log_flush();  // the logger writes on its own thread; ExitProcess would otherwise drop the last lines
-    ExitProcess(UINT(code));
-}
-
 // Sleep precision. Windows' default scheduler tick is 15.6 ms, so sleep_for rounds any request below it up to that --
 // the vsync thread then cannot produce a 120 Hz (8.3 ms) or 240 Hz (4.2 ms) clock at all, and the present pacing
 // drifts by up to a tick. MEASURED: with the default tick the game held 62 fps median on a 240 Hz model and 68 on
@@ -110,6 +103,17 @@ static void drop_timer_resolution() {
     if (!g_timer_period) return;
     g_timer_period = false;
     timeEndPeriod(1);
+}
+
+void exit_thread() { ExitThread(0); }
+void exit_process(int code) {
+    nx::nvn::pipeline_cache_flush();  // the cache writer runs on its own thread; do not drop this scene's pipelines
+    nx::log_flush();  // the logger writes on its own thread; terminating immediately would otherwise drop the last lines
+    drop_timer_resolution();  // restore Windows' scheduler tick before terminating without DLL_PROCESS_DETACH
+    // TerminateProcess skips DLL_PROCESS_DETACH / atexit teardown, avoiding driver DLL unload crashes (Vulkan ICDs /
+    // overlays tearing down out of order while detached game or worker threads are still running).
+    TerminateProcess(GetCurrentProcess(), UINT(code));
+    ExitProcess(UINT(code));  // unreachable unless TerminateProcess fails; satisfies [[noreturn]]
 }
 
 void sleep_ns(int64_t ns) { std::this_thread::sleep_for(std::chrono::nanoseconds(ns)); }
@@ -512,9 +516,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM w, LPARAM l) {
     switch (msg) {
         case WM_CLOSE:
             log("window closed");
-            nx::nvn::pipeline_cache_flush();
-            log_flush();
-            ExitProcess(0);
+            exit_process(0);
         case WM_INPUT:
             if (g_mouse_captured) {
                 RAWINPUT ri;

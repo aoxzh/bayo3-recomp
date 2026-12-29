@@ -360,9 +360,20 @@ foreach(mod IN LISTS NX_MODULES)
         # sqrt without an errno-only libm fallback. This does not enable fast-math or change the runtime's flags.
         target_compile_options(game_${mod} PRIVATE -O${NX_RECOMP_OPT} ${NX_GEN_DEBUG_FLAG} -fvisibility=hidden
                                -march=x86-64-v3 -ffp-contract=off -fno-math-errno)
+    elseif(WIN32 AND NOT MSVC)
+        # Windows llvm-mingw / MinGW Clang or GCC: apply the same -O${NX_RECOMP_OPT} and x86-64-v3/FP flags as Linux
+        # so Release builds do not fall through to CMake's -O3 without -march=x86-64-v3 (Issue #26).
+        target_compile_options(game_${mod} PRIVATE -O${NX_RECOMP_OPT} ${NX_GEN_DEBUG_FLAG} -fvisibility=hidden
+                               -march=x86-64-v3 -ffp-contract=off -fno-math-errno)
     elseif(NX_GEN_LINE_TABLES_FLAG)
-        # Windows: /Z7 embeds CodeView debug info (with line tables) in the object; MSVC and clang-cl both accept it.
+        # Windows MSVC / clang-cl: /Z7 embeds CodeView debug info (with line tables) in the object.
         target_compile_options(game_${mod} PRIVATE /Z7)
+    endif()
+    # table.cpp holds only static function/relocation/symbol tables: skip optimization to save compile time and RAM.
+    if(MSVC)
+        set_source_files_properties("${NX_GEN_DIR}/${mod}/table.cpp" PROPERTIES COMPILE_OPTIONS "/Od")
+    else()
+        set_source_files_properties("${NX_GEN_DIR}/${mod}/table.cpp" PROPERTIES COMPILE_OPTIONS "-O0")
     endif()
     if(NX_SANITIZE_ACTIVE AND NOT NX_SANITIZE_GAME AND CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
         # The runtime, game glue and tests were given -fsanitize=... by cmake/NXSanitizers.cmake; the generated and
@@ -515,7 +526,7 @@ if(ANDROID)
     target_link_libraries(${NX_GAME} PRIVATE ${NX_GAME_LIBRARIES} android log aaudio mediandk)
     target_compile_options(${NX_GAME} PRIVATE -fvisibility=hidden -fno-semantic-interposition -march=armv8.2-a+crypto)
     # The glue's ANativeActivity_onCreate must be exported. 16 KB page alignment: Android 15+ devices with 16 KB pages.
-    target_link_options(${NX_GAME} PRIVATE -u ANativeActivity_onCreate -Wl,-z,max-page-size=16384)
+    target_link_options(${NX_GAME} PRIVATE -u ANativeActivity_onCreate -Wl,-z,max-page-size=16384 -Wl,-Bsymbolic-functions)
 elseif(APPLE)
     # macOS: SDL3 (window, input, audio) and the Vulkan loader + MoltenVK from Homebrew
     # (brew install sdl3 vulkan-headers vulkan-loader molten-vk).

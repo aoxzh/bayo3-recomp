@@ -159,7 +159,8 @@ def build(found, toolset, jobs):
     def one(item):
         module, src, obj = item
         part = obj.with_suffix('.o.part')
-        r = subprocess.run([str(c) for c in common + ['-I', gen / module, '-c', src, '-o', part]],
+        opt = ['-O0'] if src.name == 'table.cpp' else []
+        r = subprocess.run([str(c) for c in common + opt + ['-I', gen / module, '-c', src, '-o', part]],
                            capture_output=True, text=True)
         if r.returncode:
             return f'{src.name}: {r.stderr[-2000:]}'
@@ -182,7 +183,7 @@ def build(found, toolset, jobs):
     b3_win.run([cxx, *target, '-fuse-ld=lld', '-static-libstdc++', '-shared', '-o', lib,
                 '-Wl,--whole-archive', toolset / 'toolset/runtime/libbayonetta3.a', '-Wl,--no-whole-archive',
                 f'@{rsp}', '-landroid', '-llog', '-laaudio', '-lmediandk', '-u', 'ANativeActivity_onCreate',
-                '-Wl,-z,max-page-size=16384', '-Wl,--strip-debug'], log)
+                '-Wl,-Bsymbolic-functions', '-Wl,-z,max-page-size=16384', '-Wl,--strip-debug'], log)
     say(f'phone: built {lib.name} ({lib.stat().st_size / 1e6:.0f} MB) in {round(time.time() - started)} s')
     return lib
 
@@ -399,12 +400,13 @@ def spec_rules(memory, khz, vulkan, gpu):
         elif n < 730:
             weak.append(f'{gpu}: a mid-range GPU, expect a low frame rate')
     elif mali:
-        # Two digits: Bifrost and the first Valhall parts. G31-G76: entry-level or old drivers (the Mali-G57 MC2 of
-        # #9 could not build one pipeline); G68/G77/G78: mid-range. Three digits (G610 and up), Immortalis: untested.
+        # Two digits (10-99): Bifrost and the first Valhall parts. G31-G76: entry-level or old drivers (the Mali-G57
+        # MC2 of #9 could not build one pipeline); G68/G77/G78: mid-range. Single-digit Arm 5th-Gen (Mali-G1-Ultra,
+        # Mali-G2-*), three-digit (G610 and up), and Immortalis: modern, untested.
         n = int(mali.group(1))
-        if n < 100 and n not in (68, 77, 78):
+        if 10 <= n < 100 and n not in (68, 77, 78):
             below.append(f"{gpu} (its driver could not build the game's shaders on a Mali-G57)")
-        elif n < 100:
+        elif 10 <= n < 100:
             weak.append(f'{gpu}: a mid-range GPU, expect a low frame rate')
         else:
             weak.append(f'{gpu}: not tested yet')
@@ -424,7 +426,7 @@ def phone_spec(phone):
     gpu = gles.group(1).replace('(TM)', '').replace('  ', ' ').strip() if gles else ''
     if not gpu:  # newer Android prints no GLES line: the kernel's GPU drivers name it ("Adreno830v2", "Mali-G57 2 cores")
         kgsl = re.match(r'Adreno(\d+)', phone.shell('cat /sys/class/kgsl/kgsl-3d0/gpu_model 2>/dev/null', check=False))
-        mali = re.match(r'(Mali-\w+)', phone.shell('cat /sys/class/misc/mali0/device/gpuinfo 2>/dev/null', check=False))
+        mali = re.match(r'((?:Mali|Immortalis)-[\w-]+)', phone.shell('cat /sys/class/misc/mali0/device/gpuinfo 2>/dev/null', check=False))
         gpu = f'Adreno {kgsl.group(1)}' if kgsl else mali.group(1) if mali else ''
     return spec_rules(int(mem.group(1)) * 1024 if mem else 0, max((int(f) for f in freqs if f.isdigit()), default=0),
                       int(vulkan.group(1)) if vulkan else 0, gpu), gpu

@@ -261,13 +261,11 @@ class XiPad:
         return int.from_bytes(buf.raw[4:6], 'little')
 
     def pressed(self):
-        if not self.lib:
+        if not self.lib or not self.names:
             return set()
         buttons = self._state(self.slot)
         if buttons is None:
-            self.refresh()
-            buttons = self._state(self.slot) if self.names else None
-        if buttons is None:
+            self.names = []
             self.last.clear()
             return set()
         down = {name for name, bit in self.BUTTONS.items() if buttons & bit}
@@ -658,6 +656,7 @@ class Launcher(tk.Tk):
         self.task_lines = queue.Queue()
         self.task_log = []
         self.task_step, self.task_done, self.task_total = '', 0, 1
+        self.showing_task_log = False
         self.update_found = None  # a newer release (b3_update.latest_release), from the check at start
         self.updating = None      # the update's progress line while it downloads and unpacks
         self.exit_text = None  # the game's last exit, kept on the home screen until something else is said
@@ -706,7 +705,25 @@ class Launcher(tk.Tk):
         if cfg.is_on(self.conf.effective(next(s for s in cfg.SETTINGS if s.key == 'check_updates'))):
             threading.Thread(target=self._check_update, daemon=True).start()
 
+    def _stop_task(self):
+        """Terminate an active setup/update child process tree so closing the window never leaves orphan builds."""
+        proc = self.__dict__.get('task')
+        if proc is None or proc.poll() is not None:
+            return
+        try:
+            if os.name == 'nt':
+                subprocess.run(['taskkill', '/F', '/T', '/PID', str(proc.pid)], capture_output=True,
+                               creationflags=subprocess.CREATE_NO_WINDOW)
+            else:
+                os.killpg(os.getpgid(proc.pid), 15)
+        except OSError:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+
     def destroy(self):
+        self._stop_task()
         self.pad.close()
         super().destroy()
 
@@ -1503,11 +1520,14 @@ class Launcher(tk.Tk):
         self.task_kind, self.task_log = kind, []
         self.task_step, self.task_done = '', 0
         self.task_total = 7 if kind == 'setup' else 1
-        flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+        kw = dict(cwd=str(self.root), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                  text=True, encoding='utf-8', errors='replace')
+        if os.name == 'nt':
+            kw['creationflags'] = subprocess.CREATE_NO_WINDOW
+        else:
+            kw['start_new_session'] = True
         try:
-            self.task = subprocess.Popen([sys.executable, str(self.root / 'tools/b3_win.py'), *args],
-                                         cwd=str(self.root), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                         text=True, encoding='utf-8', errors='replace', creationflags=flags)
+            self.task = subprocess.Popen([sys.executable, str(self.root / 'tools/b3_win.py'), *args], **kw)
         except OSError as exc:
             self._set_status(_('Could not start {kind}: {exc}').format(kind=kind, exc=exc), bad=True)
             return
@@ -1517,8 +1537,17 @@ class Launcher(tk.Tk):
                 lines.put(line.rstrip())
         threading.Thread(target=read, daemon=True).start()
         self.log_shown = True
+        self.showing_task_log = True
+        self._show_task_log()
         self._set_status(_('{kind}: starting').format(kind=_(kind.capitalize())))
         self.layout()
+
+    def _show_task_log(self):
+        self.log_view.configure(state='normal')
+        self.log_view.delete('1.0', 'end')
+        self.log_view.insert('end', '\n'.join(self.task_log[-80:]))
+        self.log_view.see('end')
+        self.log_view.configure(state='disabled')
 
     def _task_line(self, line):
         """Progress from b3_win.py's lines: `b3: <step>: done in N s` (setup), `b3: update: <step>: ...` (update)."""
@@ -1545,11 +1574,7 @@ class Launcher(tk.Tk):
             self._task_line(line)
             changed = True
         if changed and self.log_shown:
-            self.log_view.configure(state='normal')
-            self.log_view.delete('1.0', 'end')
-            self.log_view.insert('end', '\n'.join(self.task_log[-80:]))
-            self.log_view.see('end')
-            self.log_view.configure(state='disabled')
+            self._show_task_log()
         if self.task is not None and self.task.poll() is not None and self.task_lines.empty():
             code, kind = self.task.returncode, self.task_kind
             self.task = None
@@ -1646,6 +1671,7 @@ class Launcher(tk.Tk):
         if not self.save(quiet=True):
             return
         self.status_bad = False
+        self.showing_task_log = False
         if cfg.is_on(self.conf.get('headless')):
             self._set_status(_('Headless is on: the game runs without a window (turn it off to play)'), bad=True)
         env = cfg.launch_env(self.root, self.conf, base=dict(os.environ))
@@ -1755,7 +1781,12 @@ class Launcher(tk.Tk):
     def toggle_log(self):
         self.log_shown = not self.log_shown
         if self.log_shown:
-            self._poll_log_once()
+            if self.task is not None or self.__dict__.get('showing_task_log', False):
+                self._show_task_log()
+            else:
+                self._poll_log_once()
+        elif self.task is None:
+            self.showing_task_log = False
         self.layout()
 
     # -- timers -----------------------------------------------------------------------------------------------------
@@ -1799,7 +1830,7 @@ class Launcher(tk.Tk):
             pass
 
     def _poll_log(self):
-        if self.log_shown:
+        if self.log_shown and self.task is None and not self.__dict__.get('showing_task_log', False):
             self._poll_log_once()
         self.after(1500, self._poll_log)
 

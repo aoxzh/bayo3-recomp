@@ -63,6 +63,14 @@ bool vk_vertex_divisor();
 uint32_t vk_vertex_divisor_max();
 // The core features the device was created with (all the GPU has): depthClamp, depthBiasClamp, depthBounds, ...
 const VkPhysicalDeviceFeatures& vk_features();
+// Subgroup stage support and optional graphics/shader capabilities queried at device creation (used by the SPIR-V
+// sanitizer and pipeline state guards, e.g. for ARM Mali / Immortalis drivers).
+uint32_t vk_subgroup_supported_stages();
+bool vk_has_fragment_shader_interlock();
+inline bool vk_has_clip_distance() { return vk_features().shaderClipDistance != VK_FALSE; }
+inline bool vk_has_cull_distance() { return vk_features().shaderCullDistance != VK_FALSE; }
+inline bool vk_has_tess_point_size() { return vk_features().shaderTessellationAndGeometryPointSize != VK_FALSE; }
+inline bool vk_has_fill_mode_non_solid() { return vk_features().fillModeNonSolid != VK_FALSE; }
 // The device's properties, read once when the device was made. Prefer this to p_vkGetPhysicalDeviceProperties: the
 // replay reads limits per indirect draw and per descriptor batch, and the driver call there is not free.
 const VkPhysicalDeviceProperties& device_properties();

@@ -134,7 +134,11 @@ void log_append(const char* buf, bool may_drop) {
 }
 
 std::vector<LoadedModule> g_modules;
-std::unordered_map<std::string, uint64_t> g_exports;
+struct Export {
+    uint64_t addr;
+    uint8_t bind;  // ELF STB_GLOBAL (1) overrides earlier STB_WEAK (2)
+};
+std::unordered_map<std::string, Export> g_exports;
 
 struct Thunk {
     std::string name;
@@ -327,7 +331,7 @@ void trace_sp(CPU& c, uint64_t pc) {
 
 uint64_t find_symbol(const char* name) {
     auto it = g_exports.find(name);
-    return it == g_exports.end() ? 0 : it->second;
+    return it == g_exports.end() ? 0 : it->second.addr;
 }
 
 void load_modules(const ModuleInfo* const* mods, size_t count, const std::string& data_dir) {
@@ -386,8 +390,8 @@ void load_modules(const ModuleInfo* const* mods, size_t count, const std::string
             const Symbol& s = mi->symbols[k];
             if (s.imported || !s.name[0] || s.bind == 0) continue;  // skip locals
             auto it = g_exports.find(s.name);
-            if (it == g_exports.end() || s.bind == 1)  // global beats weak; first global wins
-                if (it == g_exports.end()) g_exports[s.name] = mi->base + s.value;
+            if (it == g_exports.end() || (s.bind == 1 && it->second.bind != 1))  // global beats weak; first global wins
+                g_exports[s.name] = {mi->base + s.value, s.bind};
         }
         log("loaded %s at %llx (%llu functions, %llu relocs)", mi->name, (unsigned long long)mi->base,
             (unsigned long long)mi->func_count, (unsigned long long)mi->reloc_count);

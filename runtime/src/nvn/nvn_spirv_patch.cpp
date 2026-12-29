@@ -10,6 +10,9 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <set>
+#include <unordered_map>
+#include <unordered_set>
 
 #include "nvn_pipeline.h"
 
@@ -456,6 +459,17 @@ bool zero_vertex_outputs(const std::vector<uint32_t>& in, std::vector<uint32_t>&
 bool make_position_invariant(const std::vector<uint32_t>& in, std::vector<uint32_t>& out) {
     constexpr uint32_t OpMemberDecorate = 72, DecorationBuiltIn = 11, DecorationInvariant = 18, BuiltInPosition = 0;
     if (in.size() < 5) return false;
+    std::set<uint32_t> has_var_inv;
+    std::set<std::pair<uint32_t, uint32_t>> has_member_inv;
+    for (size_t i = 5; i < in.size();) {
+        uint32_t len = in[i] >> 16, op = in[i] & 0xffff;
+        if (!len || i + len > in.size()) return false;
+        const uint32_t* w = &in[i];
+        if (op == OpDecorate && len == 3 && w[2] == DecorationInvariant) has_var_inv.insert(w[1]);
+        else if (op == OpMemberDecorate && len == 4 && w[3] == DecorationInvariant)
+            has_member_inv.insert({w[1], w[2]});
+        i += len;
+    }
     out.assign(in.begin(), in.begin() + 5);
     bool changed = false;
     for (size_t i = 5; i < in.size();) {
@@ -464,11 +478,15 @@ bool make_position_invariant(const std::vector<uint32_t>& in, std::vector<uint32
         out.insert(out.end(), in.begin() + i, in.begin() + i + len);
         const uint32_t* w = &in[i];
         if (op == OpDecorate && len == 4 && w[2] == DecorationBuiltIn && w[3] == BuiltInPosition) {
-            out.insert(out.end(), {(3u << 16) | OpDecorate, w[1], DecorationInvariant});
-            changed = true;
+            if (has_var_inv.insert(w[1]).second) {
+                out.insert(out.end(), {(3u << 16) | OpDecorate, w[1], DecorationInvariant});
+                changed = true;
+            }
         } else if (op == OpMemberDecorate && len == 5 && w[3] == DecorationBuiltIn && w[4] == BuiltInPosition) {
-            out.insert(out.end(), {(4u << 16) | OpMemberDecorate, w[1], w[2], DecorationInvariant});
-            changed = true;
+            if (has_member_inv.insert({w[1], w[2]}).second) {
+                out.insert(out.end(), {(4u << 16) | OpMemberDecorate, w[1], w[2], DecorationInvariant});
+                changed = true;
+            }
         }
         i += len;
     }
@@ -785,6 +803,614 @@ bool patch_ufloat_outputs(const std::vector<uint32_t>& in, uint32_t locations, s
     }
     if (!renamed) return false;
     out.insert(out.end(), fn.begin(), fn.end());
+    return true;
+}
+
+// ---- device capability legalization (ARM Mali / strict SPIR-V drivers) -------------------------------------------
+// Offline-translated Maxwell shaders unconditionally declare:
+//   1. OpExtension "SPV_EXT_fragment_shader_interlock" + OpCapability FragmentShaderPixelInterlockEXT on every FS,
+//      even when no interlock instruction is used (unsupported on all Mali GPUs).
+//   2. OpCapability GroupNonUniform{Vote,Ballot,Shuffle} on every VS/TCS/TES, even when no subgroup op or built-in is
+//      used (Mali's subgroupSupportedStages covers FRAGMENT|COMPUTE|RAY_*, not VERTEX/TESS/GEOM).
+//   3. gl_PerVertex members ClipDistance / CullDistance (and TCS/TES PointSize) even when never accessed (Mali reports
+//      shaderClipDistance=0, shaderCullDistance=0, shaderTessellationAndGeometryPointSize=0).
+// Stripping only proven-unused declarations makes every module conform to the target device's capabilities.
+bool sanitize_spirv_capabilities(const std::vector<uint32_t>& in, const SpirvSanitizeCaps& caps,
+                                 std::vector<uint32_t>& out, SpirvSanitizeStats* stats) {
+    if (stats) *stats = {};
+    if (in.size() < 5 || in[0] != 0x07230203u) return false;
+
+    constexpr uint32_t OpName = 5, OpMemberName = 6, OpExtension = 10, OpEntryPoint = 15, OpExecutionMode = 16,
+                       OpCapability = 17, OpTypeInt = 21, OpTypeArray = 28, OpTypeStruct = 30, OpTypePointer = 32,
+                       OpConstant = 43, OpFunction = 54, OpVariable = 59, OpAccessChain = 65,
+                       OpInBoundsAccessChain = 66, OpDecorate = 71, OpMemberDecorate = 72;
+    constexpr uint32_t DecBlock = 2, DecBuiltIn = 11;
+    constexpr uint32_t BiPointSize = 1, BiClipDistance = 3, BiCullDistance = 4;
+    constexpr uint32_t CapTessPointSize = 23, CapClipDistance = 32, CapCullDistance = 33,
+                       CapInterlockSample = 5363, CapInterlockShadingRate = 5372, CapInterlockPixel = 5378;
+    constexpr uint32_t OpBeginInvocationInterlockEXT = 5364, OpEndInvocationInterlockEXT = 5365;
+
+    auto is_subgroup_cap = [](uint32_t c) { return (c >= 61 && c <= 68) || c == 6026; };
+    auto is_subgroup_op = [](uint32_t op) {
+        return (op >= 333 && op <= 368) || (op >= 4160 && op <= 4163) || op == 6110 || op == 6111;
+    };
+    auto is_subgroup_builtin = [](uint32_t bi) {
+        return (bi >= 36 && bi <= 41) || (bi >= 4416 && bi <= 4420);
+    };
+    auto is_interlock_cap = [](uint32_t c) {
+        return c == CapInterlockSample || c == CapInterlockPixel || c == CapInterlockShadingRate;
+    };
+    auto is_interlock_mode = [](uint32_t m) { return m >= 5366 && m <= 5371; };
+    auto exec_model_stage_bit = [](uint32_t model) -> uint32_t {
+        switch (model) {
+            case 0: return 0x00000001u;  // Vertex
+            case 1: return 0x00000002u;  // TessellationControl
+            case 2: return 0x00000004u;  // TessellationEvaluation
+            case 3: return 0x00000008u;  // Geometry
+            case 4: return 0x00000010u;  // Fragment
+            case 5: return 0x00000020u;  // GLCompute
+            default: return 0u;
+        }
+    };
+    auto ext_is_interlock = [](const uint32_t* w, uint32_t n) -> bool {
+        if (n < 2) return false;
+        std::string s;
+        s.reserve((n - 1) * 4);
+        for (uint32_t k = 1; k < n; k++) {
+            for (int b = 0; b < 4; b++) {
+                char ch = char((w[k] >> (8 * b)) & 0xff);
+                if (!ch) return s == "SPV_EXT_fragment_shader_interlock";
+                s.push_back(ch);
+            }
+        }
+        return s == "SPV_EXT_fragment_shader_interlock";
+    };
+
+    struct SInst {
+        size_t at;
+        uint32_t op, len;
+    };
+    std::vector<SInst> insts;
+    insts.reserve(in.size() / 4);
+    for (size_t i = 5; i < in.size();) {
+        const uint32_t len = in[i] >> 16, op = in[i] & 0xffff;
+        if (!len || len > in.size() - i) return false;
+        insts.push_back({i, op, len});
+        i += len;
+    }
+
+    uint32_t bound = in[3];
+    if (!bound || bound > 0xffffff00u) return false;
+
+    uint32_t stage_mask = 0;
+    bool has_unknown_stage = false;
+    bool has_tess_stage = false;
+    bool uses_interlock = false;
+    bool uses_subgroup = false;
+    bool has_interlock_decl = false;
+    bool has_subgroup_cap = false;
+
+    std::unordered_set<uint32_t> block_structs;
+    std::unordered_map<uint32_t, std::vector<uint32_t>> struct_members;  // struct_id -> member types
+    std::unordered_set<uint32_t> duplicate_structs;                      // malformed duplicate OpTypeStruct result IDs
+    std::unordered_map<uint32_t, std::map<uint32_t, uint32_t>> member_builtin;  // struct_id -> (member -> BuiltIn)
+    std::unordered_map<uint32_t, uint32_t> array_elem;   // array_type_id -> elem_type_id
+    std::unordered_map<uint32_t, uint32_t> ptr_pointee;  // ptr_type_id -> pointee_type_id
+    std::unordered_set<uint32_t> int32_types;            // OpTypeInt width==32
+    std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> const_int32;  // const_id -> (type_id, value)
+    std::map<std::pair<uint32_t, uint32_t>, uint32_t> const_lookup;           // (type_id, value) -> const_id
+    size_t first_function = in.size();
+
+    for (const SInst& n : insts) {
+        const uint32_t* w = &in[n.at];
+        if (n.op == OpEntryPoint && n.len >= 3) {
+            const uint32_t bit = exec_model_stage_bit(w[1]);
+            if (bit) stage_mask |= bit;
+            else has_unknown_stage = true;
+            if (w[1] == 1 || w[1] == 2) has_tess_stage = true;
+        } else if (n.op == OpExecutionMode && n.len >= 3 && is_interlock_mode(w[2])) {
+            uses_interlock = true;
+        } else if (n.op == OpBeginInvocationInterlockEXT || n.op == OpEndInvocationInterlockEXT) {
+            uses_interlock = true;
+        } else if (n.op == OpExtension && ext_is_interlock(w, n.len)) {
+            has_interlock_decl = true;
+        } else if (n.op == OpCapability && n.len == 2) {
+            if (is_interlock_cap(w[1])) has_interlock_decl = true;
+            if (is_subgroup_cap(w[1])) has_subgroup_cap = true;
+        } else if (is_subgroup_op(n.op)) {
+            uses_subgroup = true;
+        } else if (n.op == OpDecorate && n.len >= 3) {
+            if (w[2] == DecBlock) block_structs.insert(w[1]);
+            if (w[2] == DecBuiltIn && n.len >= 4 && is_subgroup_builtin(w[3])) uses_subgroup = true;
+        } else if (n.op == OpMemberDecorate && n.len >= 5 && w[3] == DecBuiltIn) {
+            member_builtin[w[1]][w[2]] = w[4];
+            if (is_subgroup_builtin(w[4])) uses_subgroup = true;
+        } else if (n.op == OpTypeInt && n.len == 4 && w[2] == 32) {
+            int32_types.insert(w[1]);
+        } else if (n.op == OpTypeArray && n.len == 4) {
+            array_elem[w[1]] = w[2];
+        } else if (n.op == OpTypeStruct && n.len >= 2) {
+            auto [it, inserted] = struct_members.emplace(w[1], std::vector<uint32_t>(w + 2, w + n.len));
+            if (!inserted) duplicate_structs.insert(w[1]);
+        } else if (n.op == OpTypePointer && n.len == 4) {
+            ptr_pointee[w[1]] = w[3];
+        } else if (n.op == OpConstant && n.len == 4 && int32_types.count(w[1])) {
+            const_int32[w[2]] = {w[1], w[3]};
+            const_lookup.emplace(std::make_pair(w[1], w[3]), w[2]);
+        } else if (n.op == 46 /*OpConstantNull*/ && n.len == 3 && int32_types.count(w[1])) {
+            const_int32[w[2]] = {w[1], 0u};
+            const_lookup.emplace(std::make_pair(w[1], 0u), w[2]);
+        } else if (n.op == OpFunction && first_function == in.size()) {
+            first_function = n.at;
+        }
+    }
+
+    const bool strip_interlock = !caps.fragment_shader_interlock && has_interlock_decl && !uses_interlock;
+    const bool strip_subgroup = has_subgroup_cap && !uses_subgroup && !has_unknown_stage && stage_mask != 0 &&
+                                (stage_mask & caps.subgroup_supported_stages) == 0;
+
+    // Identify candidate Block structs carrying unsupported ClipDistance/CullDistance (or TCS/TES PointSize).
+    struct StructPlan {
+        std::vector<bool> candidate;
+        std::vector<bool> used;
+        std::vector<uint32_t> remap;  // old member -> new member (UINT32_MAX if stripped)
+        bool safe = true;
+        uint32_t stripped_count = 0;
+    };
+    std::unordered_map<uint32_t, StructPlan> plans;
+    for (const auto& [sid, builtins] : member_builtin) {
+        if (!block_structs.count(sid) || duplicate_structs.count(sid)) continue;
+        auto sit = struct_members.find(sid);
+        if (sit == struct_members.end() || sit->second.empty()) continue;
+        StructPlan plan;
+        plan.candidate.assign(sit->second.size(), false);
+        plan.used.assign(sit->second.size(), false);
+        bool any = false;
+        for (const auto& [m, bi] : builtins) {
+            if (m >= sit->second.size()) continue;
+            if ((bi == BiClipDistance && !caps.clip_distance) || (bi == BiCullDistance && !caps.cull_distance) ||
+                (bi == BiPointSize && has_tess_stage && !caps.tess_point_size)) {
+                plan.candidate[m] = true;
+                any = true;
+            }
+        }
+        if (any) plans.emplace(sid, std::move(plan));
+    }
+
+    // Map any type (candidate struct or nested OpTypeArray of one) -> (struct_id, array_depth).
+    std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> type_to_struct;
+    if (!plans.empty()) {
+        for (const auto& [sid, _] : plans) type_to_struct[sid] = {sid, 0u};
+        bool progress = true;
+        while (progress) {
+            progress = false;
+            for (const auto& [arr_id, elem_id] : array_elem) {
+                if (type_to_struct.count(arr_id)) continue;
+                auto it = type_to_struct.find(elem_id);
+                if (it != type_to_struct.end()) {
+                    type_to_struct[arr_id] = {it->second.first, it->second.second + 1u};
+                    progress = true;
+                }
+            }
+        }
+    }
+
+    // Map pointer types and pointer values referencing candidate structs or their enclosing arrays.
+    std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> ptr_type_to_struct;
+    for (const auto& [pt, pointee] : ptr_pointee) {
+        if (auto it = type_to_struct.find(pointee); it != type_to_struct.end()) ptr_type_to_struct[pt] = it->second;
+    }
+
+    struct ChainFix {
+        size_t inst_index;
+        uint32_t operand_pos;
+        uint32_t struct_id;
+        uint32_t old_member;
+        uint32_t const_type;
+    };
+    std::vector<ChainFix> chain_fixes;
+    std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> ptr_val_to_struct;
+
+    if (!plans.empty()) {
+        // First collect OpVariable and intermediate OpAccessChain pointers to candidate structs/arrays.
+        for (size_t idx = 0; idx < insts.size(); idx++) {
+            const SInst& n = insts[idx];
+            const uint32_t* w = &in[n.at];
+            if (n.op == OpVariable && n.len >= 4) {
+                if (auto it = ptr_type_to_struct.find(w[1]); it != ptr_type_to_struct.end()) {
+                    if (n.len > 4) plans[it->second.first].safe = false;  // initializer on candidate block
+                    else ptr_val_to_struct[w[2]] = it->second;
+                }
+            } else if ((n.op == OpAccessChain || n.op == OpInBoundsAccessChain) && n.len >= 4) {
+                auto base = ptr_val_to_struct.find(w[3]);
+                if (base == ptr_val_to_struct.end()) {
+                    // Any other access chain yielding a pointer to a candidate struct is unexpected: bail on it.
+                    if (auto rt = ptr_type_to_struct.find(w[1]); rt != ptr_type_to_struct.end())
+                        plans[rt->second.first].safe = false;
+                    continue;
+                }
+                const uint32_t sid = base->second.first;
+                const uint32_t depth = base->second.second;
+                const uint32_t nindices = n.len - 4;
+                if (nindices == 0) {
+                    ptr_val_to_struct[w[2]] = base->second;
+                } else if (nindices <= depth) {
+                    ptr_val_to_struct[w[2]] = {sid, depth - nindices};
+                } else {
+                    const uint32_t pos = 4 + depth;
+                    auto cit = const_int32.find(w[pos]);
+                    auto& plan = plans[sid];
+                    if (cit == const_int32.end() || cit->second.second >= plan.used.size()) {
+                        plan.safe = false;
+                    } else {
+                        plan.used[cit->second.second] = true;
+                        chain_fixes.push_back({idx, pos, sid, cit->second.second, cit->second.first});
+                    }
+                }
+            }
+        }
+
+        // Conservatively reject any candidate struct whose type, pointer type, or pointer value is used by an
+        // instruction we do not explicitly account for (e.g. whole-struct load/store/copy/call/composite ops).
+        // Inspect only ID operand slots so numeric literals (OpExtInst opcode, shuffle/extract indices, image/memory/
+        // control masks, constants, etc.) never false-positive when they numerically match an ID.
+        auto mark_unsafe_if_affected = [&](uint32_t id) {
+            if (auto it = type_to_struct.find(id); it != type_to_struct.end()) plans[it->second.first].safe = false;
+            if (auto it = ptr_type_to_struct.find(id); it != ptr_type_to_struct.end())
+                plans[it->second.first].safe = false;
+            if (auto it = ptr_val_to_struct.find(id); it != ptr_val_to_struct.end())
+                plans[it->second.first].safe = false;
+        };
+        auto check_at = [&](const uint32_t* w, uint32_t len, uint32_t k) {
+            if (k < len) mark_unsafe_if_affected(w[k]);
+        };
+        auto check_range = [&](const uint32_t* w, uint32_t len, uint32_t start) {
+            for (uint32_t k = start; k < len; k++) mark_unsafe_if_affected(w[k]);
+        };
+        for (const SInst& n : insts) {
+            const uint32_t* w = &in[n.at];
+            switch (n.op) {
+                // Metadata, declarations without relevant ID operands, and zero-operand control/barrier ops.
+                case 0 /*OpNop*/:
+                case 2 /*OpSourceContinued*/:
+                case 3 /*OpSource*/:
+                case 4 /*OpSourceExtension*/:
+                case OpName:
+                case OpMemberName:
+                case 7 /*OpString*/:
+                case 8 /*OpLine*/:
+                case OpExtension:
+                case 11 /*OpExtInstImport*/:
+                case 14 /*OpMemoryModel*/:
+                case OpEntryPoint:
+                case OpExecutionMode:
+                case OpCapability:
+                case 19 /*OpTypeVoid*/:
+                case 20 /*OpTypeBool*/:
+                case OpTypeInt:
+                case 22 /*OpTypeFloat*/:
+                case 26 /*OpTypeSampler*/:
+                case 56 /*OpFunctionEnd*/:
+                case OpMemberDecorate:
+                case 73 /*OpDecorationGroup*/:
+                case 218 /*OpEmitVertex*/:
+                case 219 /*OpEndPrimitive*/:
+                case 220 /*OpEmitStreamVertex*/:
+                case 221 /*OpEndStreamPrimitive*/:
+                case 248 /*OpLabel*/:
+                case 249 /*OpBranch*/:
+                case 252 /*OpKill*/:
+                case 253 /*OpReturn*/:
+                case 255 /*OpUnreachable*/:
+                case 317 /*OpNoLine*/:
+                case 331 /*OpExecutionModeId*/:
+                case 4416 /*OpTerminateInvocation*/:
+                case OpBeginInvocationInterlockEXT:
+                case OpEndInvocationInterlockEXT:
+                case 5380 /*OpDemoteToHelperInvocation*/:
+                case 5633 /*OpMemberDecorateString*/:
+                    break;
+                case OpDecorate:
+                    if (n.len >= 3 && w[2] != DecBlock && type_to_struct.count(w[1]))
+                        plans[type_to_struct[w[1]].first].safe = false;
+                    break;
+                case 332 /*OpDecorateId*/:
+                    check_at(w, n.len, 1);
+                    check_range(w, n.len, 3);
+                    break;
+                case 5632 /*OpDecorateString*/:
+                    check_at(w, n.len, 1);
+                    break;
+                case 75 /*OpGroupMemberDecorate*/:
+                    check_at(w, n.len, 1);
+                    for (uint32_t k = 2; k < n.len; k += 2) mark_unsafe_if_affected(w[k]);
+                    break;
+                case OpTypeStruct:
+                    check_range(w, n.len, 2);  // nested struct containing a candidate struct is unsafe
+                    break;
+                case OpTypeArray:
+                    check_at(w, n.len, 3);  // element type w[2] is tracked in type_to_struct
+                    break;
+                case OpTypePointer:
+                    // Direct pointers to type_to_struct are tracked in ptr_type_to_struct; reject pointer-to-pointer.
+                    if (n.len >= 4) {
+                        if (auto it = ptr_type_to_struct.find(w[3]); it != ptr_type_to_struct.end())
+                            plans[it->second.first].safe = false;
+                    }
+                    break;
+                case 23 /*OpTypeVector*/:
+                case 24 /*OpTypeMatrix*/:
+                case 25 /*OpTypeImage*/:
+                case 27 /*OpTypeSampledImage*/:
+                case 29 /*OpTypeRuntimeArray*/:
+                    check_at(w, n.len, 2);
+                    break;
+                case 33 /*OpTypeFunction*/:
+                    check_range(w, n.len, 2);
+                    break;
+                case 1 /*OpUndef*/:
+                case 41 /*OpConstantTrue*/:
+                case 42 /*OpConstantFalse*/:
+                case OpConstant:
+                case 45 /*OpConstantSampler*/:
+                case 46 /*OpConstantNull*/:
+                case 48 /*OpSpecConstantTrue*/:
+                case 49 /*OpSpecConstantFalse*/:
+                case 50 /*OpSpecConstant*/:
+                    check_at(w, n.len, 1);
+                    break;
+                case 52 /*OpSpecConstantOp*/:
+                    check_at(w, n.len, 1);
+                    if (n.len >= 4) {
+                        if (w[3] == 79 || w[3] == 82) {
+                            check_at(w, n.len, 4);
+                            check_at(w, n.len, 5);
+                        } else if (w[3] == 81) {
+                            check_at(w, n.len, 4);
+                        } else {
+                            check_range(w, n.len, 4);
+                        }
+                    }
+                    break;
+                case 12 /*OpExtInst*/:
+                    check_at(w, n.len, 1);
+                    check_at(w, n.len, 3);
+                    check_range(w, n.len, 5);  // skip w[4] (extension instruction opcode literal)
+                    break;
+                case OpFunction:
+                    check_at(w, n.len, 1);
+                    check_at(w, n.len, 4);  // skip w[3] (FunctionControl mask literal)
+                    break;
+                case OpVariable:
+                    if (n.len > 4) check_at(w, n.len, 4);  // initializer ID (w[3] is StorageClass literal)
+                    break;
+                case 61 /*OpLoad*/:
+                case 68 /*OpArrayLength*/:
+                case 81 /*OpCompositeExtract*/:
+                    check_at(w, n.len, 1);
+                    check_at(w, n.len, 3);
+                    break;
+                case 62 /*OpStore*/:
+                case 63 /*OpCopyMemory*/:
+                case 246 /*OpLoopMerge*/:
+                case 251 /*OpSwitch*/:
+                    check_at(w, n.len, 1);
+                    check_at(w, n.len, 2);
+                    break;
+                case 64 /*OpCopyMemorySized*/:
+                case 250 /*OpBranchConditional*/:
+                    check_at(w, n.len, 1);
+                    check_at(w, n.len, 2);
+                    check_at(w, n.len, 3);
+                    break;
+                case OpAccessChain:
+                case OpInBoundsAccessChain:
+                    check_range(w, n.len, 4);
+                    break;
+                case 79 /*OpVectorShuffle*/:
+                case 82 /*OpCompositeInsert*/:
+                    check_at(w, n.len, 1);
+                    check_at(w, n.len, 3);
+                    check_at(w, n.len, 4);
+                    break;
+                // Image ops with optional ImageOperands bitmask literal at w[5] (all trailing operands are IDs).
+                case 87 /*OpImageSampleImplicitLod*/:
+                case 88 /*OpImageSampleExplicitLod*/:
+                case 91 /*OpImageSampleProjImplicitLod*/:
+                case 92 /*OpImageSampleProjExplicitLod*/:
+                case 95 /*OpImageFetch*/:
+                case 98 /*OpImageRead*/:
+                case 305 /*OpImageSparseSampleImplicitLod*/:
+                case 306 /*OpImageSparseSampleExplicitLod*/:
+                case 309 /*OpImageSparseSampleProjImplicitLod*/:
+                case 310 /*OpImageSparseSampleProjExplicitLod*/:
+                case 313 /*OpImageSparseFetch*/:
+                case 320 /*OpImageSparseRead*/:
+                    check_at(w, n.len, 1);
+                    check_at(w, n.len, 3);
+                    check_at(w, n.len, 4);
+                    check_range(w, n.len, 6);
+                    break;
+                // Image ops with optional ImageOperands bitmask literal at w[6].
+                case 89 /*OpImageSampleDrefImplicitLod*/:
+                case 90 /*OpImageSampleDrefExplicitLod*/:
+                case 93 /*OpImageSampleProjDrefImplicitLod*/:
+                case 94 /*OpImageSampleProjDrefExplicitLod*/:
+                case 96 /*OpImageGather*/:
+                case 97 /*OpImageDrefGather*/:
+                case 307 /*OpImageSparseSampleDrefImplicitLod*/:
+                case 308 /*OpImageSparseSampleDrefExplicitLod*/:
+                case 311 /*OpImageSparseSampleProjDrefImplicitLod*/:
+                case 312 /*OpImageSparseSampleProjDrefExplicitLod*/:
+                case 314 /*OpImageSparseGather*/:
+                case 315 /*OpImageSparseDrefGather*/:
+                    check_at(w, n.len, 1);
+                    check_at(w, n.len, 3);
+                    check_at(w, n.len, 4);
+                    check_at(w, n.len, 5);
+                    check_range(w, n.len, 7);
+                    break;
+                case 99 /*OpImageWrite*/:
+                    check_at(w, n.len, 1);
+                    check_at(w, n.len, 2);
+                    check_at(w, n.len, 3);
+                    check_range(w, n.len, 5);  // skip w[4] (ImageOperands literal)
+                    break;
+                case 247 /*OpSelectionMerge*/:
+                case 256 /*OpLifetimeStart*/:
+                case 257 /*OpLifetimeStop*/:
+                    check_at(w, n.len, 1);
+                    break;
+                // Group / subgroup ops taking a GroupOperation literal at w[4].
+                case 265: case 266: case 267: case 268: case 269: case 270: case 271: case 272: case 273:
+                case 341 /*OpGroupNonUniformBallotBitCount*/:
+                case 349: case 350: case 351: case 352: case 353: case 354: case 355:
+                case 356: case 357: case 358: case 359: case 360: case 361: case 362:
+                    check_at(w, n.len, 1);
+                    check_at(w, n.len, 3);
+                    check_range(w, n.len, 5);
+                    break;
+                default:
+                    // Pure-ID instructions (OpBitcast, OpCopyObject, OpSelect, OpPhi, OpFunctionCall, OpPtrAccessChain,
+                    // OpCompositeConstruct, OpReturnValue, OpAtomic*, etc.) and any unknown opcodes.
+                    check_range(w, n.len, 1);
+                    break;
+            }
+        }
+    }
+
+    uint32_t total_stripped_members = 0;
+    for (auto& [sid, plan] : plans) {
+        if (!plan.safe) continue;
+        const size_t nmem = plan.candidate.size();
+        plan.remap.assign(nmem, UINT32_MAX);
+        uint32_t next_m = 0;
+        for (size_t m = 0; m < nmem; m++) {
+            if (plan.candidate[m] && !plan.used[m]) plan.stripped_count++;
+            else plan.remap[m] = next_m++;
+        }
+        // Never leave an empty struct.
+        if (next_m == 0) {
+            plan.safe = false;
+            plan.stripped_count = 0;
+        } else {
+            total_stripped_members += plan.stripped_count;
+        }
+    }
+
+    // Prepare any new integer constants needed for remapped OpAccessChain member indices.
+    std::unordered_map<size_t, std::pair<uint32_t, uint32_t>> inst_operand_rewrite;  // inst_idx -> (pos, new_const_id)
+    std::vector<uint32_t> new_constants;
+    if (total_stripped_members) {
+        for (const ChainFix& fx : chain_fixes) {
+            const auto& plan = plans[fx.struct_id];
+            if (!plan.safe || !plan.stripped_count) continue;
+            const uint32_t new_m = plan.remap[fx.old_member];
+            if (new_m == fx.old_member) continue;
+            auto key = std::make_pair(fx.const_type, new_m);
+            uint32_t cid = 0;
+            if (auto it = const_lookup.find(key); it != const_lookup.end()) {
+                cid = it->second;
+            } else {
+                cid = bound++;
+                const_lookup[key] = cid;
+                new_constants.insert(new_constants.end(), {(4u << 16) | OpConstant, fx.const_type, cid, new_m});
+            }
+            inst_operand_rewrite[fx.inst_index] = {fx.operand_pos, cid};
+        }
+    }
+
+    // Check whether ClipDistance/CullDistance/TessellationPointSize built-ins remain anywhere after stripping.
+    bool clip_remains = false, cull_remains = false, tess_ps_remains = false;
+    bool has_clip_cap = false, has_cull_cap = false, has_tess_ps_cap = false;
+    for (const SInst& n : insts) {
+        const uint32_t* w = &in[n.at];
+        if (n.op == OpCapability && n.len == 2) {
+            if (w[1] == CapClipDistance) has_clip_cap = true;
+            else if (w[1] == CapCullDistance) has_cull_cap = true;
+            else if (w[1] == CapTessPointSize) has_tess_ps_cap = true;
+        } else if (n.op == OpDecorate && n.len >= 4 && w[2] == DecBuiltIn) {
+            if (w[3] == BiClipDistance) clip_remains = true;
+            else if (w[3] == BiCullDistance) cull_remains = true;
+            else if (w[3] == BiPointSize && has_tess_stage) tess_ps_remains = true;
+        } else if (n.op == OpMemberDecorate && n.len >= 5 && w[3] == DecBuiltIn) {
+            bool dropped = false;
+            if (auto it = plans.find(w[1]); it != plans.end() && it->second.safe && it->second.stripped_count &&
+                                            w[2] < it->second.remap.size())
+                dropped = it->second.remap[w[2]] == UINT32_MAX;
+            if (!dropped) {
+                if (w[4] == BiClipDistance) clip_remains = true;
+                else if (w[4] == BiCullDistance) cull_remains = true;
+                else if (w[4] == BiPointSize && has_tess_stage) tess_ps_remains = true;
+            }
+        }
+    }
+    const bool strip_clip_cap = !caps.clip_distance && has_clip_cap && !clip_remains;
+    const bool strip_cull_cap = !caps.cull_distance && has_cull_cap && !cull_remains;
+    const bool strip_tess_ps_cap = !caps.tess_point_size && has_tess_stage && has_tess_ps_cap && !tess_ps_remains;
+
+    if (!strip_interlock && !strip_subgroup && !total_stripped_members && !strip_clip_cap && !strip_cull_cap &&
+        !strip_tess_ps_cap)
+        return false;
+
+    out.clear();
+    out.reserve(in.size() + new_constants.size());
+    out.insert(out.end(), in.begin(), in.begin() + 5);
+    for (size_t idx = 0; idx < insts.size(); idx++) {
+        const SInst& n = insts[idx];
+        const uint32_t* w = &in[n.at];
+        if (n.at == first_function && !new_constants.empty())
+            out.insert(out.end(), new_constants.begin(), new_constants.end());
+
+        if (strip_interlock && n.op == OpExtension && ext_is_interlock(w, n.len)) continue;
+        if (n.op == OpCapability && n.len == 2) {
+            if (strip_interlock && is_interlock_cap(w[1])) continue;
+            if (strip_subgroup && is_subgroup_cap(w[1])) continue;
+            if (strip_clip_cap && w[1] == CapClipDistance) continue;
+            if (strip_cull_cap && w[1] == CapCullDistance) continue;
+            if (strip_tess_ps_cap && w[1] == CapTessPointSize) continue;
+        }
+        if ((n.op == OpMemberDecorate || n.op == OpMemberName) && n.len >= 3) {
+            if (auto it = plans.find(w[1]); it != plans.end() && it->second.safe && it->second.stripped_count &&
+                                            w[2] < it->second.remap.size()) {
+                const uint32_t nm = it->second.remap[w[2]];
+                if (nm == UINT32_MAX) continue;
+                const size_t base_out = out.size();
+                out.insert(out.end(), w, w + n.len);
+                out[base_out + 2] = nm;
+                continue;
+            }
+        }
+        if (n.op == OpTypeStruct && n.len >= 2) {
+            if (auto it = plans.find(w[1]); it != plans.end() && it->second.safe && it->second.stripped_count &&
+                                            size_t(n.len - 2) == it->second.remap.size()) {
+                std::vector<uint32_t> nw;
+                nw.push_back(0);
+                nw.push_back(w[1]);
+                for (size_t m = 0; m < it->second.remap.size(); m++)
+                    if (it->second.remap[m] != UINT32_MAX) nw.push_back(w[2 + m]);
+                nw[0] = (uint32_t(nw.size()) << 16) | OpTypeStruct;
+                out.insert(out.end(), nw.begin(), nw.end());
+                continue;
+            }
+        }
+        if (auto rw = inst_operand_rewrite.find(idx); rw != inst_operand_rewrite.end()) {
+            const size_t base_out = out.size();
+            out.insert(out.end(), w, w + n.len);
+            out[base_out + rw->second.first] = rw->second.second;
+            continue;
+        }
+        out.insert(out.end(), w, w + n.len);
+    }
+    if (first_function == in.size() && !new_constants.empty())
+        out.insert(out.end(), new_constants.begin(), new_constants.end());
+    out[3] = bound;
+
+    if (stats) {
+        stats->stripped_interlock = strip_interlock;
+        stats->stripped_subgroup_caps = strip_subgroup;
+        stats->stripped_per_vertex_members = total_stripped_members;
+    }
     return true;
 }
 

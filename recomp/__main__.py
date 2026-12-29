@@ -3,15 +3,16 @@
 Usage: python -m recomp <module.nso> <out dir> --name main --base 0x4000000000 [--only 0xADDR ...]
 
 Writes (all symbols are prefixed with the module name, so several modules link into one program):
-  funcs.h         NXB (the module's load address) and declarations of every recompiled function
+  funcs.h         NXB (the module's load address) and <nx/cpu.h>
   table.cpp       nx::ModuleInfo: guest offset -> function, relocations, symbols, init arrays, segments
-  code_NNN.cpp    the functions, split into translation units
+  code_NNN.cpp    the functions, split into translation units (with per-file minimal forward declarations)
   report.txt      coverage: unhandled instructions, unresolved indirect branches
 """
 import argparse
 import contextlib
 import io
 import os
+import re
 import time
 
 from . import analysis, b3_hooks, emit, nso, patches
@@ -39,6 +40,13 @@ def open_if_changed(path):
 
 def cstr(s):
     return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def referenced_decls(body, known_fns, prefix):
+    """Forward declarations for module functions directly called by `body` (sorted for stability)."""
+    pat = re.compile(rf"\b({re.escape(prefix)}_[0-9A-F]{{8}})\(c\)")
+    refs = sorted(fn for fn in set(pat.findall(body)) if fn in known_fns)
+    return "".join(f"void {fn}(nx::CPU& c);\n" for fn in refs)
 
 
 def main():
@@ -75,12 +83,13 @@ def main():
         want = {int(x, 16) for x in args.only}
         funcs = [f for f in funcs if f.start in want]
 
+    known_fns = {e.fn(f.start) for f in an.functions}
+
     with open_if_changed(os.path.join(args.out, "funcs.h")) as h:
         # --base is an address in the reference layout (modules at 0x40_0000_0000); the build's NX_BASE (nx/cpu.h,
         # per host) moves all modules together, so the same generated code serves every platform.
-        h.write(f"#pragma once\n#include <nx/cpu.h>\n\n#undef NXB\n#define NXB (NX_BASE + {base - REF_BASE:#x}ull)\n\n")
-        for f in an.functions:
-            h.write(f"void {e.fn(f.start)}(nx::CPU& c);\n")
+        # Keep funcs.h free of per-function declarations so adding an entry does not rebuild every code_NNN.cpp.
+        h.write(f"#pragma once\n#include <nx/cpu.h>\n\n#undef NXB\n#define NXB (NX_BASE + {base - REF_BASE:#x}ull)\n")
 
     files = []
     cur, cur_n = [], 0
@@ -95,12 +104,15 @@ def main():
                 if 'nx::neon_tbl<' in body:
                     out.write('#include <nx/neon_tbl.h>\n')
                 out.write(b3_hooks.includes(body))
+                decls = referenced_decls(body, known_fns, name)
+                if decls:
+                    out.write("\n" + decls)
                 out.write("\n" + body)
                 out.write("\n")
             files.append(fname)
             cur, cur_n = [], 0
         if k % 4000 == 0:
-            print(f"  emitted {k}/{len(funcs)} functions ({time.time() - t:.0f}s)")
+            print(f"  emitted {k}/{len(funcs)} functions ({time.time() - t:.0f}s)", flush=True)
 
     write_table(os.path.join(args.out, "table.cpp"), m, an, e, name, base)
 
@@ -110,7 +122,7 @@ def main():
         for mn, n in e.unhandled.most_common():
             out.write(f"{n:8} {mn}\n")
     print(f"done: {len(files)} files, handled {e.handled}, unhandled {sum(e.unhandled.values())} "
-          f"({time.time() - t:.0f}s)")
+          f"({time.time() - t:.0f}s)", flush=True)
     for mn, n in e.unhandled.most_common(30):
         print(f"  {n:7} {mn}")
 
@@ -121,7 +133,9 @@ REF_BASE = 0x4000000000  # where --base addresses are measured from (NX_BASE of 
 def write_table(path, m, an, e, name, base):
     with open_if_changed(path) as out:
         out.write('#include "funcs.h"\n#include <nx/module.h>\n\n')
-        out.write("static const nx::FuncEntry funcs[] = {\n")
+        for f in an.functions:
+            out.write(f"void {e.fn(f.start)}(nx::CPU& c);\n")
+        out.write("\nstatic const nx::FuncEntry funcs[] = {\n")
         for f in an.functions:
             out.write(f"    {{{f.start:#x}, {e.fn(f.start)}}},\n")
         out.write("};\n\n")

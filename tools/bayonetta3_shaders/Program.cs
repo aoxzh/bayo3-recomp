@@ -260,12 +260,16 @@ namespace SpirvHarness
         {
             ProcessStartInfo psi = new(tool, ["--target-env", targetEnv, path])
             {
+                UseShellExecute = false,
+                CreateNoWindow = true,
                 RedirectStandardError = true,
                 RedirectStandardOutput = true,
             };
             using Process p = Process.Start(psi);
-            string err = p.StandardError.ReadToEnd() + p.StandardOutput.ReadToEnd();
+            Task<string> outTask = p.StandardOutput.ReadToEndAsync();
+            Task<string> errTask = p.StandardError.ReadToEndAsync();
             p.WaitForExit();
+            string err = errTask.GetAwaiter().GetResult() + outTask.GetAwaiter().GetResult();
             if (p.ExitCode == 0) return "";
             string first = err.Split('\n').FirstOrDefault(l => l.StartsWith("error")) ?? err.Split('\n')[0];
             return first.Trim();

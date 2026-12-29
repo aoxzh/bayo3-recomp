@@ -78,6 +78,9 @@ bool g_integrated = false;
 // indexed indirect path alone (NX_REPLAY_PROF op 49: 712 calls/frame at 8.1 us each, two property reads per call).
 VkPhysicalDeviceProperties g_props{};
 bool g_require_sg32 = false;  // compute pipelines are made with a required subgroup size of 32 (Maxwell's warp)  // the chosen GPU is an integrated one (unified memory, the GPU is the long side)
+uint32_t g_subgroup_supported_stages = 0;  // VkPhysicalDeviceSubgroupProperties::supportedStages
+bool g_fragment_shader_interlock = false;
+bool g_draw_parameters = false;
 VkPhysicalDeviceFeatures g_features{};  // the core features enabled (vk_features())
 bool g_draw_indirect_count = false;
 bool g_depth_range_unrestricted = false;
@@ -277,24 +280,36 @@ bool init() {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES};
     if (has_divisor) {
         // The maximum the game may ask for (bounded below by the core limit of 1 when the driver reports nothing).
+        // Use the EXT properties sType when only EXT is exposed on Vulkan < 1.4, and KHR/core otherwise.
+        const bool ext_only_13 = has_divisor_ext && !has_divisor_khr && props.apiVersion < VK_API_VERSION_1_4;
         VkPhysicalDeviceVertexAttributeDivisorProperties dprops{
-            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES};
+            ext_only_13 ? VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_EXT
+                        : VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES};
         VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
         p2.pNext = &dprops;
         p_vkGetPhysicalDeviceProperties2(g_physical, &p2);
         g_vertex_divisor_max = std::max(1u, dprops.maxVertexAttribDivisor);
-        // Enable the name this driver actually exposes (the core KHR alias needs no separate enable on 1.4+).
-        if (has_divisor_ext) dexts.push_back(VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME);
+        // Enable the name this driver actually exposes: KHR is core only on Vulkan 1.4+, so Vulkan 1.3 drivers that
+        // expose only VK_KHR_vertex_attribute_divisor (e.g. Mali-G925 / Mali-G1-Ultra) must enable it in dexts.
+        if (has_divisor_ext)
+            dexts.push_back(VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME);
+        else if (has_divisor_khr && props.apiVersion < VK_API_VERSION_1_4)
+            dexts.push_back("VK_KHR_vertex_attribute_divisor");
     }
     // Pipeline optimizations (opt-out with =0):
     // - Dynamic cull/front (core Vulkan 1.3) and EDS3 blend/mask cut pipeline permutation counts sharply.
+    //   EDS3 stays off by default on Android, Mali (0x13b5), and Intel integrated Windows GPUs (0x8086).
     // - Graphics Pipeline Library (3-part stage libraries) cuts first-time pipeline compile stutters on desktop GPUs
-    //   that expose both extensions (off by default on Android/Mali/portability unless NX_GRAPHICS_PIPELINE_LIBRARY=1).
+    //   that expose both extensions (off by default on Android/Mali/portability unless NX_GRAPHICS_PIPELINE_LIBRARY=1;
+    //   Mali r54p1 GPL has severe fatal GPU faults).
     const char* opt_dynamic = std::getenv("NX_EXTENDED_DYNAMIC_STATE");
     const bool want_dynamic = opt_dynamic ? (opt_dynamic[0] == '1') : (props.apiVersion >= VK_API_VERSION_1_3);
     const bool want_eds3 = opt_dynamic ? (opt_dynamic[0] == '1') :
 #if defined(__ANDROID__)
                                        false;
+#elif defined(_WIN32)
+                                       (props.apiVersion >= VK_API_VERSION_1_3 && props.vendorID != 0x13b5 &&
+                                        !(props.vendorID == 0x8086 && g_integrated));
 #else
                                        (props.apiVersion >= VK_API_VERSION_1_3 && props.vendorID != 0x13b5);
 #endif
@@ -319,12 +334,13 @@ bool init() {
         dexts.push_back(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME);
         dexts.push_back(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
     }
-    // Features: everything core the GPU has, dynamic rendering (1.3), 8-bit indices (NVN has them), clip-space
-    // depth -1..1 (NVN's default depth mode, what Wonder uses), and on MoltenVK the portability subset's own
-    // features, which must be enabled to be used.
+    // Features: everything core the GPU has, dynamic rendering (1.3), draw parameters (1.1), 8-bit indices (NVN has
+    // them), clip-space depth -1..1 (NVN's default depth mode, what Wonder uses), and on MoltenVK the portability
+    // subset's own features, which must be enabled to be used.
     VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    VkPhysicalDeviceVulkan11Features f11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
     VkPhysicalDeviceIndexTypeUint8FeaturesEXT fu8{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES_EXT};
     VkPhysicalDeviceDepthClipControlFeaturesEXT fclip{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT};
     struct {  // VkPhysicalDevicePortabilitySubsetFeaturesKHR, without its header (beta extensions)
@@ -334,7 +350,8 @@ bool init() {
     } fport;
     features.pNext = &f13;
     f13.pNext = &f12;
-    void** tail = &f12.pNext;
+    f12.pNext = &f11;
+    void** tail = &f11.pNext;
     if (has_extension(dext, "VK_EXT_index_type_uint8")) {
         dexts.push_back("VK_EXT_index_type_uint8");
         *tail = &fu8, tail = &fu8.pNext;
@@ -362,31 +379,41 @@ bool init() {
     feds3.extendedDynamicState3ColorBlendEquation = blend_features;
     feds3.extendedDynamicState3ColorWriteMask = blend_features;
     g_pipeline_library = has_gpl && fgpl.graphicsPipelineLibrary;
+    g_fragment_shader_interlock = false;
     {   // The translated shaders assume Maxwell's warp of 32 (TRANSLATOR.md). Intel runs subgroups of 8, 16 or 32 as its
         // compiler chooses; where the size can be pinned (core 1.3 subgroup size control), compute pipelines pin 32.
         VkPhysicalDeviceSubgroupSizeControlProperties sgc{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES};
+        VkPhysicalDeviceSubgroupProperties sgp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+        sgc.pNext = &sgp;
         VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
         p2.pNext = &sgc;
         p_vkGetPhysicalDeviceProperties2(g_physical, &p2);
+        g_subgroup_supported_stages = sgp.supportedStages;
         const char* e = std::getenv("NX_SUBGROUP32");
         bool can = f13.subgroupSizeControl && sgc.minSubgroupSize <= 32 && sgc.maxSubgroupSize >= 32 &&
                    (sgc.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT);
         g_require_sg32 = can && e && e[0] == '1';  // experimental, off by default: no visible effect on the Intel silhouettes
-        log("nvn/vk: subgroup sizes %u..%u, compute subgroup size %s", sgc.minSubgroupSize, sgc.maxSubgroupSize,
-            g_require_sg32 ? "pinned to 32" : "left to the driver");
+        log("nvn/vk: subgroup sizes %u..%u (stages %#x), compute subgroup size %s", sgc.minSubgroupSize,
+            sgc.maxSubgroupSize, g_subgroup_supported_stages, g_require_sg32 ? "pinned to 32" : "left to the driver");
     }
     g_draw_indirect_count = f12.drawIndirectCount != VK_FALSE;
+    g_draw_parameters = f11.shaderDrawParameters != VK_FALSE;
     // The chain still carries fdivisor into the device create, so setting it TRUE here is what enables the feature.
     g_vertex_divisor = has_divisor && fdivisor.vertexAttributeInstanceRateDivisor == VK_TRUE;
     fdivisor.vertexAttributeInstanceRateDivisor = g_vertex_divisor ? VK_TRUE : VK_FALSE;
     fdivisor.vertexAttributeInstanceRateZeroDivisor = VK_FALSE;  // NVN has no zero-divisor streams
     log("nvn/vk: vertex attribute divisor %s (max %u)%s", g_vertex_divisor ? "on" : "off", g_vertex_divisor_max,
         g_vertex_divisor ? "" : ": instanced streams advance once per instance");
-    // Only the requested 1.2 feature belongs in the device-enable chain.
+    // Only the requested 1.2 and 1.1 features belong in the device-enable chain.
     f12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, f12.pNext};
     f12.drawIndirectCount = g_draw_indirect_count ? VK_TRUE : VK_FALSE;
+    f11 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, f11.pNext};
+    f11.shaderDrawParameters = g_draw_parameters ? VK_TRUE : VK_FALSE;
     g_depth_clip_control = fclip.depthClipControl;
     g_features = features.features;
+    log("nvn/vk: shaderDrawParameters %u, clipDistance %u, cullDistance %u, fillModeNonSolid %u",
+        unsigned(g_draw_parameters), g_features.shaderClipDistance, g_features.shaderCullDistance,
+        g_features.fillModeNonSolid);
     // NX_ASTC_DECODE=1|linear|srgb: the CPU decoder even where the GPU has ASTC (to compare the two on one GPU).
     set_astc_native(g_features.textureCompressionASTC_LDR);
     log("nvn/vk: ASTC %s", astc_native() ? "native" : "decoded to RGBA8 at upload (no textureCompressionASTC_LDR)");
@@ -502,14 +529,38 @@ bool init() {
 // first. A new Android window (the app back from home or the lock screen) needs a new surface (gpu_present).
 void* g_window = nullptr;
 uint64_t g_window_gen = 0;
+
+void destroy_swapchain_only() {
+    if (g_swapchain) {
+        if (async_gpu()) frame_wait_all();
+        p_vkDeviceWaitIdle(g_device);
+        present_pass_release();
+        p_vkDestroySwapchainKHR(g_device, g_swapchain, nullptr);
+        g_swapchain = VK_NULL_HANDLE;
+    }
+}
+
+void drop_surface() {
+    destroy_swapchain_only();
+    if (g_surface) {
+        p_vkDestroySurfaceKHR(g_instance, g_surface, nullptr);
+        g_surface = VK_NULL_HANDLE;
+    }
+    if (g_window) {
+        plat::release_window(g_window);
+        g_window = nullptr;
+    }
+}
+
 bool make_surface() {
-    if (g_surface) p_vkDestroySurfaceKHR(g_instance, g_surface, nullptr);
-    if (g_window) plat::release_window(g_window);
-    g_surface = VK_NULL_HANDLE;
+    drop_surface();
     g_window = plat::create_window();  // waits for a window (Android); the generation is read once it is there
     g_window_gen = plat::window_generation();
     uint64_t surface = 0;
-    if (!check(VkResult(plat::vulkan_create_surface(g_instance, g_window, &surface, g_gipa)), "surface")) return false;
+    if (!check(VkResult(plat::vulkan_create_surface(g_instance, g_window, &surface, g_gipa)), "surface")) {
+        drop_surface();
+        return false;
+    }
     g_surface = reinterpret_cast<VkSurfaceKHR>(surface);
     uint32_t n = 0;
     p_vkGetPhysicalDeviceSurfaceFormatsKHR(g_physical, g_surface, &n, nullptr);
@@ -528,16 +579,20 @@ bool make_surface() {
     return true;
 }
 
-bool make_swapchain() {
-    if (g_swapchain) {
-        if (async_gpu()) frame_wait_all();
-        p_vkDeviceWaitIdle(g_device);
-        present_pass_release();
-        p_vkDestroySwapchainKHR(g_device, g_swapchain, nullptr);
-        g_swapchain = VK_NULL_HANDLE;
+bool make_swapchain(bool retry_surface = true) {
+    if (!g_surface) {
+        if (plat::window_minimized() || !make_surface()) return false;
     }
+    destroy_swapchain_only();
     VkSurfaceCapabilitiesKHR caps{};
-    p_vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g_physical, g_surface, &caps);
+    VkResult cap_res = p_vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g_physical, g_surface, &caps);
+    if (cap_res == VK_ERROR_SURFACE_LOST_KHR) {
+        log("nvn/vk: vkGetPhysicalDeviceSurfaceCapabilitiesKHR -> SURFACE_LOST: dropping surface");
+        drop_surface();
+        if (retry_surface && !plat::window_minimized() && make_surface()) return make_swapchain(false);
+        return false;
+    }
+    if (!check(cap_res, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR")) return false;
     VkExtent2D extent = caps.currentExtent;
     if (extent.width == UINT32_MAX) {
         uint32_t w = 0, h = 0;
@@ -599,7 +654,15 @@ bool make_swapchain() {
     static const char* const mode_names[] = {"IMMEDIATE", "MAILBOX", "FIFO", "FIFO_RELAXED"};
     log("nvn/vk: present mode %s (%u modes offered)", ci.presentMode <= 3 ? mode_names[ci.presentMode] : "?", modes_n);
     ci.clipped = VK_TRUE;
-    if (!check(p_vkCreateSwapchainKHR(g_device, &ci, nullptr, &g_swapchain), "vkCreateSwapchainKHR")) return false;
+    VkResult sc_res = p_vkCreateSwapchainKHR(g_device, &ci, nullptr, &g_swapchain);
+    if (sc_res == VK_ERROR_SURFACE_LOST_KHR || sc_res == VK_ERROR_NATIVE_WINDOW_IN_USE_KHR) {
+        log("nvn/vk: vkCreateSwapchainKHR -> %d: dropping surface%s", int(sc_res),
+            retry_surface ? " and retrying" : "");
+        drop_surface();
+        if (retry_surface && !plat::window_minimized() && make_surface()) return make_swapchain(false);
+        return false;
+    }
+    if (!check(sc_res, "vkCreateSwapchainKHR")) return false;
     uint32_t n = 0;
     p_vkGetSwapchainImagesKHR(g_device, g_swapchain, &n, nullptr);
     g_sc_images.resize(n);
@@ -644,6 +707,8 @@ bool vk_depth_range_unrestricted() { return g_depth_range_unrestricted; }
 bool vk_vertex_divisor() { return g_vertex_divisor; }
 uint32_t vk_vertex_divisor_max() { return g_vertex_divisor_max; }
 const VkPhysicalDeviceFeatures& vk_features() { return g_features; }
+uint32_t vk_subgroup_supported_stages() { return g_subgroup_supported_stages; }
+bool vk_has_fragment_shader_interlock() { return g_fragment_shader_interlock; }
 const VkPhysicalDeviceProperties& device_properties() { return g_props; }
 bool gpu_is_integrated() { return g_integrated; }
 bool gpu_require_subgroup32() { return g_require_sg32; }
@@ -1326,14 +1391,10 @@ void gpu_present(uint64_t texture, const int32_t* crop) {
     if (plat::headless()) return present_headless(texture);
     if (plat::window_minimized()) return;
     if (plat::window_generation() != g_window_gen) {  // Android: a new window after home or the lock screen
-        if (async_gpu()) frame_wait_all();
-        p_vkDeviceWaitIdle(g_device);
-        present_pass_release();
-        if (g_swapchain) p_vkDestroySwapchainKHR(g_device, g_swapchain, nullptr);
-        g_swapchain = VK_NULL_HANDLE;
         log("nvn/vk: new window: surface and swapchain re-made");
         if (!make_surface()) return;
     }
+    if (!g_surface && !make_surface()) return;
     if (!g_swapchain && !make_swapchain()) return;
     uint32_t index = 0;
     VkSemaphore acquired = async_gpu() ? frame_acquire_semaphore() : g_acquired;
@@ -1342,6 +1403,11 @@ void gpu_present(uint64_t texture, const int32_t* crop) {
     if (ph.on) ph.acquire_ns += plat::monotonic_ns() - t_phase, t_phase = plat::monotonic_ns();
     if (r == VK_ERROR_OUT_OF_DATE_KHR) {
         make_swapchain();
+        return;
+    }
+    if (r == VK_ERROR_SURFACE_LOST_KHR) {
+        log("nvn/vk: vkAcquireNextImageKHR -> SURFACE_LOST: dropping surface for recreate");
+        drop_surface();
         return;
     }
     if (!check(r, "vkAcquireNextImageKHR") || !begin()) return;
@@ -1417,14 +1483,25 @@ void gpu_present(uint64_t texture, const int32_t* crop) {
     }
     plat::frame_presented();  // cores, CPU time, present intervals (frame_stats.cpp)
     fps_overlay_frame();      // the on-screen frame rate (nvn_frame_overlay.cpp)
+    if (r == VK_ERROR_SURFACE_LOST_KHR) {
+        log("nvn/vk: vkQueuePresentKHR -> SURFACE_LOST: dropping surface for recreate");
+        drop_surface();
+        return;
+    }
     // SUBOPTIMAL re-makes the swapchain only when the surface size changed: Android returns it for every present when
     // the swapchain's transform is not the display's (an Adreno 740 did for Hades), a rebuild per frame.
     bool remake = r == VK_ERROR_OUT_OF_DATE_KHR;
     if (r == VK_SUBOPTIMAL_KHR) {  // compared with what the swapchain was made from (its extent may be turned)
         VkSurfaceCapabilitiesKHR caps{};
-        p_vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g_physical, g_surface, &caps);
-        remake = caps.currentExtent.width != g_sc_current.width || caps.currentExtent.height != g_sc_current.height ||
-                 (present_pass_wanted() && !present_pass_failed() && caps.currentTransform != g_sc_transform);
+        VkResult cap_res = p_vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g_physical, g_surface, &caps);
+        if (cap_res == VK_ERROR_SURFACE_LOST_KHR) {
+            log("nvn/vk: surface caps after SUBOPTIMAL -> SURFACE_LOST: dropping surface");
+            drop_surface();
+            return;
+        }
+        remake = cap_res == VK_SUCCESS &&
+                 (caps.currentExtent.width != g_sc_current.width || caps.currentExtent.height != g_sc_current.height ||
+                  (present_pass_wanted() && !present_pass_failed() && caps.currentTransform != g_sc_transform));
     }
     if (remake) make_swapchain();
 }

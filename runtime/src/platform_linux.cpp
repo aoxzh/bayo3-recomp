@@ -50,6 +50,11 @@
 #include "platform.h"
 #include "render_scale.h"
 
+namespace nx::nvn {
+// Weak so standalone Linux SDL tests that include platform_linux.cpp without nvn_pipeline_cache.cpp still link.
+void pipeline_cache_flush() __attribute__((weak));
+}  // namespace nx::nvn
+
 namespace nx {
 void boot();
 // kernel_watch.cpp: the guest-first crash report. The platform handler only extracts the host registers.
@@ -158,6 +163,7 @@ void start_thread(ThreadFn fn, void* arg, size_t stack_size) {
 
 void exit_thread() { pthread_exit(nullptr); }
 void exit_process(int code) {
+    if (nx::nvn::pipeline_cache_flush) nx::nvn::pipeline_cache_flush();  // do not drop this scene's pipelines
     nx::log_flush();  // the logger writes on its own thread
     std::fflush(nullptr);
     _exit(code);

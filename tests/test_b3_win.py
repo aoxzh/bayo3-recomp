@@ -219,6 +219,91 @@ def test_config_crlf_sha256():
         eq(loaded['version'], '1.2.0', 'CRLF config + upstream archive still loads')
 
 
+def test_build_jobs_and_parallel_shaders_policy():
+    """Issue #26: default build concurrency is capped by RAM and shaders run beside only at >= 16 GB."""
+    with tempfile.TemporaryDirectory() as tmp:
+        w = fresh(tmp)
+        eq(w.build_jobs(jobs=4, cores=16, mem_gb=8), 4, 'explicit --jobs overrides RAM cap')
+        eq(w.build_jobs(jobs=0, cores=8, mem_gb=8), 2, '8 GB caps jobs to 2')
+        eq(w.build_jobs(jobs=0, cores=8, mem_gb=12), 5, '12 GB caps jobs to 5')
+        eq(w.build_jobs(jobs=0, cores=16, mem_gb=16, shaders_running=False), 8, '16 GB caps 16-core host to 8')
+        eq(w.build_jobs(jobs=0, cores=16, mem_gb=16, shaders_running=True), 6, 'reserves cores while shaders run')
+        eq(w.build_jobs(jobs=0, cores=16, mem_gb=32, shaders_running=True), 12, '32 GB reserves 4 of 16 cores')
+        eq(w.build_jobs(jobs=0, cores=4, mem_gb=0), 4, 'unknown RAM falls back to core count')
+
+        old_serial = os.environ.pop('B3_SERIAL', None)
+        try:
+            check(not w.can_run_shaders_beside(mem_gb=8), '8 GB stays serial')
+            check(not w.can_run_shaders_beside(mem_gb=12), '12 GB stays serial')
+            check(w.can_run_shaders_beside(mem_gb=16), '16 GB runs shaders in parallel')
+            os.environ['B3_SERIAL'] = '1'
+            check(not w.can_run_shaders_beside(mem_gb=32), 'B3_SERIAL=1 forces serial')
+        finally:
+            if old_serial is None:
+                os.environ.pop('B3_SERIAL', None)
+            else:
+                os.environ['B3_SERIAL'] = old_serial
+
+
+def test_run_progress_streaming():
+    """run(..., progress=...) records full output in the log while forwarding periodic ticks without 'done'."""
+    with tempfile.TemporaryDirectory() as tmp:
+        w = fresh(tmp)
+        log = Path(tmp) / 'setup.log'
+        ticks = []
+        orig_say = w.say
+        w.say = ticks.append
+        try:
+            script = (
+                'print("[0/2] Re-checking globbed directories...")\n'
+                'print("[1/712] Building CXX object CMakeFiles/game_main.dir/code_000.cpp.obj")\n'
+                'print("[2/712] Building CXX object CMakeFiles/game_main.dir/code_001.cpp.obj")\n'
+                'print("[20/712] Building CXX object CMakeFiles/game_main.dir/code_019.cpp.obj")\n'
+                'print("[711/712] Linking CXX executable bayonetta3.exe")\n'
+            )
+            w.run([sys.executable, '-c', script], log=log, progress=w._build_progress('b3'))
+            w.run([sys.executable, '-c', 'print("  emitted 4000/55094 functions (20s)\\ndone: 401 files, handled 10, unhandled 0 (30s)")'],
+                  log=log, progress=w._cpu_progress('b3'))
+        finally:
+            w.say = orig_say
+        logged = log.read_text(encoding='utf-8')
+        check('[2/712]' in logged and '[711/712]' in logged, 'full ninja output preserved in log')
+        check(any('[1/712]' in t for t in ticks) and any('[20/712]' in t for t in ticks), 'periodic ninja ticks streamed')
+        check(not any('[2/712]' in t for t in ticks), 'non-interval ninja steps stay quiet')
+        check(any('Linking CXX executable bayonetta3.exe' in t for t in ticks), 'link step streamed')
+        check(any('emitted 4000/55094' in t for t in ticks), 'cpu emitted tick streamed')
+        check(any('module finished (401 files' in t for t in ticks), 'cpu module finish reworded away from done')
+        # None of the progress ticks may look like `step: done ...` to launcher _task_line
+        for t in ticks:
+            rest = t.split(': ', 1)[1] if ': ' in t else ''
+            check(not rest.startswith('done'), f'progress tick must not start with done: {t}')
+
+
+def test_android_setup_preserves_zero_jobs():
+    """On Android, setup() must pass jobs=0 through to step_build so build_android() uses its own phone RAM heuristic."""
+    import argparse
+    with tempfile.TemporaryDirectory() as tmp:
+        w = fresh(tmp)
+        dump = Path(tmp) / 'dump'
+        (dump / 'exefs').mkdir(parents=True)
+        (dump / 'romfs').mkdir(parents=True)
+        seen_jobs = []
+        for s in w.STEPS:
+            if s == 'build':
+                w.step_build = lambda settings, log, jobs: seen_jobs.append(jobs)
+            else:
+                setattr(w, f'step_{s}', lambda *args: None)
+        w.memory_gb = lambda: 8.0
+        args = argparse.Namespace(dump=str(dump), program1=None, tool=None, only='build', from_step=None,
+                                  status=False, data=None, jobs=0)
+        w.ANDROID = True
+        w.setup(args)
+        eq(seen_jobs, [0], 'Android setup passes jobs=0 to step_build')
+        w.ANDROID = False
+        w.setup(args)
+        eq(seen_jobs, [0, 2], 'desktop 8 GB setup passes RAM-capped build_jobs (2) to step_build')
+
+
 def main():
     tests = [v for k, v in sorted(globals().items()) if k.startswith('test_') and callable(v)]
     for test in tests:

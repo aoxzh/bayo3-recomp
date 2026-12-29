@@ -217,6 +217,43 @@ VkShaderModule module_of(const ShaderInfo* s, const uint8_t* kinds = nullptr, ui
                 if (logged.fetch_add(1) < 3) log("nvn/vk: shader %s: %d subgroup shuffle(s) as shuffle-xor", s->hash.c_str(), n);
             }
         }
+        // Device capability legalization (ARM Mali / strict Vulkan SPIR-V compilers): strip unused interlock extension,
+        // unused stage-disallowed GroupNonUniform* caps, and unused gl_PerVertex ClipDistance/CullDistance/PointSize.
+        // NX_SPIRV_SANITIZE=0 disables; =force applies a strict Mali capability mask on any GPU for testing.
+        enum class SanitizeMode { Off, Auto, Force };
+        static const SanitizeMode sanitize_mode = [] {
+            const char* e = std::getenv("NX_SPIRV_SANITIZE");
+            if (!e || !e[0] || std::strcmp(e, "1") == 0) return SanitizeMode::Auto;
+            if (std::strcmp(e, "0") == 0) return SanitizeMode::Off;
+            if (std::strcmp(e, "force") == 0) return SanitizeMode::Force;
+            return SanitizeMode::Auto;
+        }();
+        if (sanitize_mode != SanitizeMode::Off) {
+            SpirvSanitizeCaps sc{};
+            if (sanitize_mode == SanitizeMode::Force) {
+                sc.subgroup_supported_stages = VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
+                sc.fragment_shader_interlock = false;
+                sc.clip_distance = false;
+                sc.cull_distance = false;
+                sc.tess_point_size = false;
+            } else {
+                sc.subgroup_supported_stages = vk_subgroup_supported_stages();
+                sc.fragment_shader_interlock = vk_has_fragment_shader_interlock();
+                sc.clip_distance = vk_has_clip_distance();
+                sc.cull_distance = vk_has_cull_distance();
+                sc.tess_point_size = vk_has_tess_point_size();
+            }
+            std::vector<uint32_t> sanitized;
+            SpirvSanitizeStats st{};
+            if (sanitize_spirv_capabilities(code, sc, sanitized, &st)) {
+                code.swap(sanitized);
+                static std::atomic<int> logged_san{0};
+                if (logged_san.fetch_add(1) < 4)
+                    log("nvn/vk: shader %s sanitized%s (interlock=%d subgroup=%d per_vertex=%u)", s->hash.c_str(),
+                        sanitize_mode == SanitizeMode::Force ? " [force]" : "", int(st.stripped_interlock),
+                        int(st.stripped_subgroup_caps), st.stripped_per_vertex_members);
+            }
+        }
         VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         ci.codeSize = code.size() * 4;
         ci.pCode = code.data();
@@ -751,9 +788,20 @@ VkPipeline compile(PipeBuild& b) {
     if (!p) made = p_vkCreateGraphicsPipelines(vk_device(), b.cache, 1, &b.ci, nullptr, &p);
     note_pipeline_created(plat::monotonic_ns() - t0, t_worker);
     if (made != VK_SUCCESS) {
-        // The driver's own result, so a log from a GPU that rejects pipelines (Mali, #9 / #13) says why.
-        log("nvn/vk: pipeline for %s + %s failed (VkResult %d, %u stages)", b.vs_hash.c_str(), b.fs_hash.c_str(),
-            int(made), b.ci.stageCount);
+        // The driver's own result plus a compact pipeline-state summary, so a log from a GPU that rejects pipelines
+        // (Mali, #9 / #13 / #21 / #25) shows both the VkResult and the submitted state.
+        std::string cfmts;
+        const uint32_t nc = std::min(b.ri.colorAttachmentCount, 8u);
+        for (uint32_t i = 0; i < nc; ++i) {
+            if (i) cfmts += ',';
+            cfmts += std::to_string(int(b.color_formats[i]));
+        }
+        log("nvn/vk: pipeline for %s + %s failed (VkResult %d, %u stages) [prim=%u samples=%u c=%u:[%s] z=%d/%d "
+            "vattr=%zu/%zu poly=%u pass=%s eds3=%d gpl=%d]",
+            b.vs_hash.c_str(), b.fs_hash.c_str(), int(made), b.ci.stageCount, unsigned(b.ia.topology),
+            unsigned(b.ms.rasterizationSamples), nc, cfmts.c_str(), int(b.ri.depthAttachmentFormat),
+            int(b.ri.stencilAttachmentFormat), b.attrs.size(), b.binds.size(), unsigned(b.rs.polygonMode),
+            b.ci.renderPass ? "rp" : "dyn", int(vk_extended_dynamic_blend()), int(vk_graphics_pipeline_library()));
         p = VK_NULL_HANDLE;
     } else if (g_trace) {
         log("nvn/vk: pipeline: %s + %s", b.vs_hash.c_str(), b.fs_hash.c_str());
@@ -796,8 +844,25 @@ struct Pool {
     unsigned threads = 0;
 };
 
+void pipe_worker_entry(void* arg) {
+    auto* pl = static_cast<Pool*>(arg);
+    t_worker = true;
+    for (;;) {
+        std::shared_ptr<PipeTask> t;
+        {
+            std::unique_lock lk(pl->m);
+            pl->cv.wait(lk, [&] { return !pl->q.empty(); });
+            t = std::move(pl->q.front());
+            pl->q.pop_front();
+        }
+        t->run();
+    }
+}
+
 Pool& pool() {
     // Leaked on purpose: the workers are detached and may still sit in a driver call at exit.
+    // Use plat::start_thread with an 8 MiB stack: Windows' default 1 MiB thread stack overflows inside Intel's
+    // igvk64.dll shader compiler during concurrent pipeline compilation.
     static Pool* p = [] {
         auto* pl = new Pool;
         const char* e = std::getenv("NX_PIPE_THREADS");
@@ -805,19 +870,7 @@ Pool& pool() {
         unsigned n = e ? unsigned(std::atoi(e)) : std::min(2u, hw > 1 ? hw - 1 : 1u);
         pl->threads = std::min(n, 8u);
         for (unsigned i = 0; i < pl->threads; i++)
-            std::thread([pl] {
-                t_worker = true;
-                for (;;) {
-                    std::shared_ptr<PipeTask> t;
-                    {
-                        std::unique_lock lk(pl->m);
-                        pl->cv.wait(lk, [&] { return !pl->q.empty(); });
-                        t = std::move(pl->q.front());
-                        pl->q.pop_front();
-                    }
-                    t->run();
-                }
-            }).detach();
+            plat::start_thread(pipe_worker_entry, pl, 8u << 20);
         return pl;
     }();
     return *p;
@@ -1136,7 +1189,7 @@ PipelineKey canonical_key(const PipelineKey& in) {
         k.polygon.cull = in.polygon.cull;
         k.polygon.front = in.polygon.front == 0 ? 0 : 1;
     }
-    k.polygon.mode = in.polygon.mode <= 1 ? in.polygon.mode : 2;
+    k.polygon.mode = (in.polygon.mode <= 1 && vk_has_fill_mode_non_solid()) ? in.polygon.mode : 2;
     uint32_t offset_bit = in.polygon.mode <= 2 ? 1u << in.polygon.mode : 4u;
     k.polygon.offset_enables = in.polygon.offset_enables & offset_bit ? 7 : 0;
     k.depth_clamp = in.depth_clamp && vk_features().depthClamp ? 1 : 0;
@@ -1320,6 +1373,13 @@ std::unique_ptr<PipeBuild> prepare_graphics_pipeline(const PipelineKey& key, con
     VkPipelineRasterizationStateCreateInfo& rs = B.rs;
     rs = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
     rs.polygonMode = key.polygon.mode == 0 ? VK_POLYGON_MODE_POINT : key.polygon.mode == 1 ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL;
+    if (rs.polygonMode != VK_POLYGON_MODE_FILL && !vk_has_fill_mode_non_solid()) {
+        static bool warned_poly = false;
+        if (!warned_poly)
+            log("nvn/vk: fillModeNonSolid unavailable; polygon mode %u replaced by FILL", key.polygon.mode),
+                warned_poly = true;
+        rs.polygonMode = VK_POLYGON_MODE_FILL;
+    }
     rs.cullMode = vk_extended_dynamic() ? VK_CULL_MODE_NONE : vk_cull(key.polygon.cull);
     // NVN front-face winding is independent of the selected window origin.
     // Vulkan measures it after the viewport transform, so positive-height

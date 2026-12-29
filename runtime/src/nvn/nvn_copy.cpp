@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <unordered_map>
 
 #include "nvn_pipeline.h"
 #include "nvn_vk.h"
@@ -42,6 +43,20 @@ void CopyTextureToTexture(CPU& c) {
 
 bool compressed(VkFormat f) {
     return (f >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && f <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK);
+}
+
+// Cached optimal-tiling format features for vkCmdBlitImage support checks (runs under the GPU lock).
+VkFormatFeatureFlags format_optimal_features(VkFormat f) {
+    static std::unordered_map<VkFormat, VkFormatFeatureFlags> cache;
+    if (!vk_physical() || !p_vkGetPhysicalDeviceFormatProperties)
+        return VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT |
+               VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+    auto it = cache.find(f);
+    if (it != cache.end()) return it->second;
+    VkFormatProperties props{};
+    p_vkGetPhysicalDeviceFormatProperties(vk_physical(), f, &props);
+    cache.emplace(f, props.optimalTilingFeatures);
+    return props.optimalTilingFeatures;
 }
 
 // A copy within one image keeps it GENERAL, where transition() records nothing: the writes before it (a pass,
@@ -142,6 +157,16 @@ void replay_copy(VkCommandBuffer cb, const Cmd& c, const CmdList& list) {
         r.extent = {uint32_t(sw), uint32_t(sh), s3d ? uint32_t(std::max(info.src[5], 1)) : 1u};
         p_vkCmdCopyImage(cb, src->image, sly, dst->image, dly, 1, &r);
     } else if (!compressed(src->format) && !compressed(dst->format) && src->aspect == dst->aspect) {
+        const VkFormatFeatureFlags src_feats = format_optimal_features(src->format);
+        const VkFormatFeatureFlags dst_feats = format_optimal_features(dst->format);
+        if (!(src_feats & VK_FORMAT_FEATURE_BLIT_SRC_BIT) || !(dst_feats & VK_FORMAT_FEATURE_BLIT_DST_BIT)) {
+            static int blit_unsupported = 0;
+            if (blit_unsupported++ < 10)
+                log("nvn: blit %llx -> %llx skipped (unsupported format features: src %d 0x%x, dst %d 0x%x)",
+                    (unsigned long long)c.a[0], (unsigned long long)c.a[1], int(src->format), uint32_t(src_feats),
+                    int(dst->format), uint32_t(dst_feats));
+            return;
+        }
         VkImageBlit b{};
         b.srcSubresource = ss, b.dstSubresource = ds;
         ds.layerCount = ss.layerCount = std::min(ss.layerCount, ds.layerCount);
@@ -152,7 +177,8 @@ void replay_copy(VkCommandBuffer cb, const Cmd& c, const CmdList& list) {
         b.dstOffsets[1] = {info.dst[0] + dw, info.dst[1] + dh, 1};
         if (info.flags & 4) std::swap(b.dstOffsets[0].x, b.dstOffsets[1].x);
         if (info.flags & 8) std::swap(b.dstOffsets[0].y, b.dstOffsets[1].y);
-        bool linear = (info.flags & 1) && src->aspect == VK_IMAGE_ASPECT_COLOR_BIT;
+        bool linear = (info.flags & 1) && src->aspect == VK_IMAGE_ASPECT_COLOR_BIT &&
+                      (src_feats & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT);
         p_vkCmdBlitImage(cb, src->image, sly, dst->image, dly, 1, &b, linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
     } else {
         static int logged = 0;
