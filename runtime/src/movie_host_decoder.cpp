@@ -206,6 +206,17 @@ uint32_t output_buffer(CPU& c, Decoder& d, uint64_t self, int index, uint64_t bu
         const uint64_t base = ld<uint64_t>(buf + kBufBase), cap = ld<uint64_t>(buf + kBufCapacity);
         const uint64_t film = film_of(c, d, self);
         if (base && film && d.w && d.h) n = movie_host_frame(film, t, d.w, d.h, reinterpret_cast<uint8_t*>(base), cap);
+        if (n == 0 && base && d.w && d.h) {
+            // An untouched zero-filled NV12 buffer (Y=0, U=0, V=0) converts to bright green in YUV->RGB.
+            // Write neutral black (Y=0, UV=128) whenever no decoded frame is available yet.
+            const size_t y_bytes = size_t(d.w) * d.h;
+            const size_t uv_bytes = 2 * size_t((d.w + 1) / 2) * size_t((d.h + 1) / 2);
+            if (y_bytes + uv_bytes <= cap) {
+                auto* dst = reinterpret_cast<uint8_t*>(base);
+                std::memset(dst, 0x00, y_bytes);
+                std::memset(dst + y_bytes, 0x80, uv_bytes);
+            }
+        }
         std::lock_guard lk(d.m);
         if (n) {
             if (++d.frames == 1)

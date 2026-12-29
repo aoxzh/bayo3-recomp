@@ -644,12 +644,15 @@ class Launcher(tk.Tk):
         self.stopping = False
         self.status_text, self.status_bad = '', False
         self._spec = None  # b3_spec.check(): this computer against the minimum, read in the background
-        threading.Thread(target=self._read_spec, daemon=True).start()
+        self._spec_thread = threading.Thread(target=self._read_spec, daemon=True)
+        self._spec_thread.start()
         self.help_text = ''
         self.pad = Pad()
         self.pad_tick = 0
         self.log_shown = False
         self._layout_job = None
+        self._menu_boxes = []   # [(x1, y1, x2, y2, index)] for home-screen pointer hit-testing (no overlap)
+        self._menu_hovered = False
         # A setup or update run through tools/b3_win.py (Windows): its output lines, the step it is on, the progress.
         self.task = None
         self.task_kind = ''
@@ -692,6 +695,9 @@ class Launcher(tk.Tk):
         self._load_values()
         self._set_status(self._ready_text())
         self.canvas.bind('<Configure>', lambda _e: self._schedule_layout())
+        self.canvas.bind('<Motion>', self._on_canvas_motion, add='+')
+        self.canvas.bind('<Leave>', self._on_canvas_leave, add='+')
+        self.canvas.bind('<Button-1>', self._on_canvas_click, add='+')
         self.bind('<Escape>', lambda _e: self._escape())
         self.bind('<Control-Return>', lambda _e: self.play())
         self.bind('<Control-s>', lambda _e: self.view == 'settings' and self.save())
@@ -712,11 +718,11 @@ class Launcher(tk.Tk):
             return
         try:
             if os.name == 'nt':
-                subprocess.run(['taskkill', '/F', '/T', '/PID', str(proc.pid)], capture_output=True,
+                subprocess.run(['taskkill', '/F', '/T', '/PID', str(proc.pid)], capture_output=True, timeout=5,
                                creationflags=subprocess.CREATE_NO_WINDOW)
             else:
                 os.killpg(os.getpgid(proc.pid), 15)
-        except OSError:
+        except (OSError, subprocess.SubprocessError):
             try:
                 proc.terminate()
             except OSError:
@@ -779,6 +785,10 @@ class Launcher(tk.Tk):
         c = self.canvas
         w, h = max(c.winfo_width(), 2), max(c.winfo_height(), 2)
         c.delete('chrome')
+        self._menu_boxes = []
+        if self.view != 'home' and self._menu_hovered:
+            self._menu_hovered = False
+            c.configure(cursor='')
         for item in list(self.windows.values()) + [m[4] for m in self.mods] + [m[i] for m in self.mods
                                                                                 for i in (6, 8)]:
             c.itemconfigure(item, state='hidden')
@@ -954,10 +964,13 @@ class Launcher(tk.Tk):
                            size=11)
                 del notes
 
-        # The menu.
+        # The menu. Hit-testing uses exact half-open [y1, y2) boxes in _on_canvas_motion/_on_canvas_click instead of
+        # per-item <Enter> tag bindings: redrawing a shrunk selected highlight inside <Enter> otherwise lets Tk's
+        # PickCurrentItem re-hit the adjacent row on the 1 px seam and spin layout() forever (#26).
         labels = self._menu_labels()
         x1, y = menu_box[0] + px(16), menu_box[1] + px(18)
         x2 = menu_box[2] - px(16)
+        boxes = []
         for i, key in enumerate(menu):
             selected = i == self.menu_index
             tag = f'menu{i}'
@@ -967,6 +980,7 @@ class Launcher(tk.Tk):
                 glyph = '■' if key == 'play' and self.proc is not None else '▶'
                 self._text((x1 + x2) // 2, y + button_h // 2, glyph + '   ' + labels[key], (UI, 14, 'bold'), BG,
                            anchor='center', tags=(tag,))
+                boxes.append((x1, y, x2, y + button_h, i))
                 y += button_h + px(12)
             else:
                 if selected:
@@ -974,16 +988,12 @@ class Launcher(tk.Tk):
                                 tags=('chrome', tag))
                     c.create_rectangle(x1, y + px(10), x1 + px(3), y + row_h - px(10), fill=CYAN, outline='',
                                        tags=('chrome', tag))
-                else:  # an invisible target, so the whole row takes the pointer
-                    c.create_rectangle(x1, y, x2, y + row_h, fill='', outline='', tags=('chrome', tag))
                 colour = (GOLD if key == 'update' else TEXT) if selected else (GOLD if key == 'update' else MUTED)
                 self._text(x1 + px(18), y + row_h // 2, labels[key], (UI, 12, 'bold' if selected else 'normal'),
                            colour, tags=(tag,))
+                boxes.append((x1, y, x2, y + row_h, i))
                 y += row_h
-            c.tag_bind(tag, '<Enter>', lambda _e, i=i: self._menu_select(i))
-            c.tag_bind(tag, '<Button-1>', lambda _e, i=i: (self._menu_select(i), self._menu_activate()))
-            c.tag_bind(tag, '<Enter>', lambda _e: c.configure(cursor='hand2'), add='+')
-            c.tag_bind(tag, '<Leave>', lambda _e: c.configure(cursor=''))
+        self._menu_boxes = boxes
 
         # The state of things: can it start, is a controller there, what will it run at.
         sx1, sy = status_box[0] + px(22), status_box[1] + px(26)
@@ -1232,6 +1242,41 @@ class Launcher(tk.Tk):
 
     def _home_enter(self, event):
         if self.view == 'home' and event.widget in (self, self.canvas):
+            self._menu_activate()
+
+    def _menu_hit(self, x, y):
+        """Index of the home menu row containing (x, y) using disjoint half-open [y1, y2) intervals, or None."""
+        if self.view != 'home':
+            return None
+        for x1, y1, x2, y2, index in self.__dict__.get('_menu_boxes', ()):
+            if x1 <= x < x2 and y1 <= y < y2:
+                return index
+        return None
+
+    def _on_canvas_motion(self, event):
+        if self.view != 'home':
+            return
+        hit = self._menu_hit(event.x, event.y)
+        if hit is not None:
+            if not self._menu_hovered:
+                self._menu_hovered = True
+                self.canvas.configure(cursor='hand2')
+            self._menu_select(hit)
+        elif self._menu_hovered:
+            self._menu_hovered = False
+            self.canvas.configure(cursor='')
+
+    def _on_canvas_leave(self, _event):
+        if self._menu_hovered:
+            self._menu_hovered = False
+            self.canvas.configure(cursor='')
+
+    def _on_canvas_click(self, event):
+        if self.view != 'home':
+            return
+        hit = self._menu_hit(event.x, event.y)
+        if hit is not None:
+            self._menu_select(hit)
             self._menu_activate()
 
     def _menu_select(self, index):
@@ -1625,7 +1670,11 @@ class Launcher(tk.Tk):
         """Before Play and setup: below the minimum (b3_spec.pc_rules), say why and go on only if asked (default no,
         remembered for the same findings); a computer that may struggle is told once."""
         if self._spec is None:
-            self._read_spec()
+            thread = self.__dict__.get('_spec_thread')
+            if thread is not None and thread.is_alive():
+                thread.join(timeout=0.25)
+        if self._spec is None:
+            return True  # never block the Tk UI thread waiting on slow WMI/PowerShell probes
         below, weak, summary = self._spec
         state = self.root / 'private' / 'spec-answered.txt'
         try:
@@ -1745,11 +1794,11 @@ class Launcher(tk.Tk):
         try:
             if os.name == 'nt':
                 # No process groups to signal: ask the tree to close, and the game's own window close path runs.
-                subprocess.run(['taskkill', '/F', '/T', '/PID', str(self.proc.pid)], capture_output=True,
+                subprocess.run(['taskkill', '/F', '/T', '/PID', str(self.proc.pid)], capture_output=True, timeout=5,
                                creationflags=subprocess.CREATE_NO_WINDOW)
             else:
                 os.killpg(os.getpgid(self.proc.pid), 15)   # SIGTERM to the whole group: the handoff child too
-        except OSError:
+        except (OSError, subprocess.SubprocessError):
             pass
         self._set_status(_('Stopping…'))
 
@@ -1820,7 +1869,13 @@ class Launcher(tk.Tk):
             if not self.paths['log'].exists():
                 text = [_('(no log yet: it appears once the game has run)')]
             else:
-                text = self.paths['log'].read_text(encoding='utf-8', errors='replace').splitlines()[-80:]
+                # Read only the tail (64 KiB) so large game logs never stall the UI thread on refresh.
+                with self.paths['log'].open('rb') as f:
+                    f.seek(0, os.SEEK_END)
+                    size = f.tell()
+                    f.seek(max(0, size - 65536))
+                    tail = f.read().decode('utf-8', errors='replace')
+                text = tail.splitlines()[-80:]
             self.log_view.configure(state='normal')
             self.log_view.delete('1.0', 'end')
             self.log_view.insert('end', '\n'.join(text) or _('(empty log)'))

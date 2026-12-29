@@ -107,6 +107,15 @@ def main():
     check(not below and not weak, 'the discrete GPU counts, not the iGPU beside it')
     check(rules(0, '', 0, []) == ([], []), 'nothing read: nothing refused')
 
+    # gpu_names(root) should prefer the Vulkan GPU already logged by the game without spawning PowerShell/lspci.
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        log = Path(td) / ('private/win/logs/game.log' if sys.platform == 'win32' else 'private/b3.log')
+        log.parent.mkdir(parents=True)
+        log.write_text('nvn/vk: using GPU 0, NVIDIA GeForce RTX 4060 Ti (NX_GPU=discrete)\n', encoding='utf-8')
+        check(b3_spec.gpu_names(td) == ['NVIDIA GeForce RTX 4060 Ti'],
+              f'gpu_names(root) did not return logged GPU: {b3_spec.gpu_names(td)}')
+
     if failures:
         print(f'b3_spec: {len(failures)} failure(s)')
         return 1

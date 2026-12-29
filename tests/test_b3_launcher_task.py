@@ -91,4 +91,39 @@ assert xi.pressed() == set() and calls == [], f'disconnected XiPad polled slots:
 xi.names = ['XInput controller 0']
 xi.last = {'a': True}
 assert xi.pressed() == set() and calls == [0] and xi.names == [] and xi.last == {}
+
+# Home menu hit-testing must assign every seam pixel to at most one row and never oscillate layout() (#26).
+layout_calls = []
+cursors = []
+fake_home = SimpleNamespace(
+    view='home',
+    menu_index=0,
+    _menu_boxes=[(72, 400, 380, 440, 0), (72, 440, 380, 480, 1), (72, 480, 380, 520, 2)],
+    _menu_hovered=False,
+    canvas=SimpleNamespace(configure=lambda **kw: cursors.append(kw.get('cursor'))),
+)
+fake_home._menu_hit = lambda x, y: b3_launcher.Launcher._menu_hit(fake_home, x, y)
+fake_home.layout = lambda: layout_calls.append(fake_home.menu_index)
+fake_home._menu_select = lambda i: b3_launcher.Launcher._menu_select(fake_home, i)
+# Exact seam y=480 belongs strictly to row 2; repeated motion on 479/480/481 never oscillates.
+assert fake_home._menu_hit(100, 479) == 1
+assert fake_home._menu_hit(100, 480) == 2
+assert fake_home._menu_hit(100, 481) == 2
+assert fake_home._menu_hit(100, 520) is None
+for y in (479, 479, 480, 480, 480, 481):
+    b3_launcher.Launcher._on_canvas_motion(fake_home, SimpleNamespace(x=100, y=y))
+assert layout_calls == [1, 2], f'unexpected menu layout churn: {layout_calls}'
+assert cursors == ['hand2'], cursors
+b3_launcher.Launcher._on_canvas_motion(fake_home, SimpleNamespace(x=10, y=480))
+assert not fake_home._menu_hovered and cursors == ['hand2', ''], cursors
+
+# pc_ok() must not block synchronously running _read_spec() when the background probe is still running.
+read_calls = []
+fake_spec_win = SimpleNamespace(
+    _spec=None,
+    _spec_thread=SimpleNamespace(is_alive=lambda: True, join=lambda timeout=None: None),
+    _read_spec=lambda: read_calls.append(1),
+)
+assert b3_launcher.Launcher.pc_ok(fake_spec_win, 'Start the game') is True
+assert read_calls == [], f'pc_ok blocked main thread calling _read_spec: {read_calls}'
 print('PASS launcher setup/update progress')

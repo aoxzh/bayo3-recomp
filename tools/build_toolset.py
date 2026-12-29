@@ -5,7 +5,7 @@ own machine only turns their dump into the game and never fetches or builds a to
     python tools/build_toolset.py --out toolset [--work private/toolset-work] [--jobs N]
 
 On Windows (needs llvm-mingw, CMake, Ninja, Git and a .NET 10 SDK on PATH, or the ones b3_win.py setup fetched):
-    toolset/bin/          spirv-val.exe, libopus.dll
+    toolset/bin/          spirv-val.exe, libopus.dll, ffmpeg.exe, ffprobe.exe (minimal static WebM/VP9 to NV12)
     toolset/shader-harness/ShaderHarness.exe   the shader translator, self-contained (no .NET on the player's PC)
     toolset/wheels/       the recompiler's Python packages (lz4, capstone) for the bundled Python
 
@@ -275,23 +275,89 @@ def sdl3(work, out, jobs):
     shutil.copyfile(src / 'LICENSE.txt', out / 'licenses/LICENSE.SDL3')
 
 
+def _posix_path(path):
+    """Convert a Windows path (C:\\foo\\bar) to MSYS/Git-Bash form (/c/foo/bar)."""
+    s = str(Path(path).resolve()).replace('\\', '/')
+    return '/' + s[0].lower() + s[2:] if len(s) >= 2 and s[1] == ':' else s
+
+
+def _win_bash():
+    """Find MSYS2 or Git-for-Windows bash.exe (never the C:\\Windows\\System32\\bash.exe WSL stub)."""
+    candidates = [
+        Path(r'C:\msys64\usr\bin\bash.exe'),
+        Path(r'C:\Program Files\Git\usr\bin\bash.exe'),
+        Path(r'C:\Program Files\Git\bin\bash.exe'),
+    ]
+    for p in candidates:
+        if p.is_file():
+            return p
+    found = shutil.which('bash')
+    if found and 'system32' not in found.lower():
+        return Path(found)
+    raise SystemExit('Windows ffmpeg build requires MSYS2 or Git Bash (bash.exe)')
+
+
 def ffmpeg(work, out, jobs):
-    """ffmpeg and ffprobe with only what runtime/src/movie.cpp asks of them: Matroska/WebM in, VP9 decoded, scaled to
-    NV12, raw video out. Static, LGPL (no --enable-gpl), a few MB."""
+    """ffmpeg and ffprobe with only what runtime/src/movie.cpp and movie_win.cpp ask of them: Matroska/WebM in, VP9
+    decoded, scaled to NV12, raw video out. Static, LGPL (no --enable-gpl), a few MB."""
     src = git(*FFMPEG, work / 'FFmpeg')
     build = work / 'ffmpeg-build'
+    if build.exists():
+        shutil.rmtree(build)
     build.mkdir(exist_ok=True)
-    run([src / 'configure', '--prefix=' + str(work / 'ffmpeg-install'), '--disable-everything', '--disable-doc',
-         '--disable-network', '--disable-autodetect', '--disable-shared', '--enable-static', '--disable-debug',
-         '--enable-ffmpeg', '--enable-ffprobe', '--enable-avcodec', '--enable-avformat', '--enable-avfilter',
-         '--enable-swscale', '--enable-decoder=vp9,opus,vorbis,rawvideo', '--enable-parser=vp9',
-         '--enable-demuxer=matroska', '--enable-encoder=rawvideo', '--enable-muxer=rawvideo',
-         '--enable-protocol=file,pipe', '--enable-filter=scale,format,null,anull,buffer,buffersink,abuffer,'
-         'abuffersink,aformat,setpts,asetpts,trim,atrim,fps', '--extra-ldflags=-static-libgcc'], cwd=build)
-    run(['make', f'-j{jobs}'], cwd=build)
-    for tool in ('ffmpeg', 'ffprobe'):
-        shutil.copyfile(build / tool, out / 'bin' / tool)
-        os.chmod(out / 'bin' / tool, 0o755)
+    common = [
+        '--disable-everything', '--disable-doc', '--disable-network', '--disable-autodetect',
+        '--disable-shared', '--enable-static', '--disable-debug',
+        '--enable-ffmpeg', '--enable-ffprobe', '--enable-avcodec', '--enable-avformat', '--enable-avfilter',
+        '--enable-swscale', '--enable-decoder=vp9,opus,vorbis,rawvideo', '--enable-parser=vp9',
+        '--enable-demuxer=matroska', '--enable-encoder=rawvideo', '--enable-muxer=rawvideo',
+        '--enable-protocol=file,pipe', '--enable-filter=scale,format,null,anull,buffer,buffersink,abuffer,'
+        'abuffersink,aformat,setpts,asetpts,trim,atrim,fps',
+    ]
+    if WINDOWS:
+        bash = _win_bash()
+        cc = shutil.which('x86_64-w64-mingw32-clang')
+        if not cc:
+            raise SystemExit('x86_64-w64-mingw32-clang not on PATH for Windows ffmpeg build')
+        nasm = shutil.which('nasm') or (r'C:\Program Files\NASM\nasm.exe' if Path(r'C:\Program Files\NASM\nasm.exe').is_file() else None)
+        make_exe = (r'C:\msys64\usr\bin\make.exe' if Path(r'C:\msys64\usr\bin\make.exe').is_file()
+                    else shutil.which('make'))
+        if not make_exe:
+            raise SystemExit('GNU make not found for Windows ffmpeg build')
+        path_dirs = [_posix_path(Path(cc).parent)]
+        if nasm:
+            path_dirs.append(_posix_path(Path(nasm).parent))
+        path_dirs.append(_posix_path(Path(make_exe).parent))
+        path_dirs.append(_posix_path(bash.parent))
+        # Preserve MSYS path translation (do not set MSYS2_ARG_CONV_EXCL=*) so native llvm-mingw receives C:/... paths.
+        env = dict(os.environ)
+        env.pop('MSYS2_ARG_CONV_EXCL', None)
+        env['MSYS2_PATH_TYPE'] = 'inherit'
+        posix_path = ':'.join(dict.fromkeys(path_dirs))
+        cfg = [
+            _posix_path(src / 'configure'),
+            '--prefix=' + _posix_path(work / 'ffmpeg-install'),
+            '--arch=x86_64', '--target-os=mingw32',
+            '--cc=x86_64-w64-mingw32-clang', '--ar=x86_64-w64-mingw32-ar',
+            '--ranlib=x86_64-w64-mingw32-ranlib', '--nm=x86_64-w64-mingw32-nm',
+            '--strip=x86_64-w64-mingw32-strip', '--windres=x86_64-w64-mingw32-windres',
+            *common,
+            *(['--disable-x86asm'] if not nasm else []),
+            '--extra-ldflags=-static',
+        ]
+        cfg_cmd = ' '.join(f"'{a}'" for a in cfg)
+        bdir = _posix_path(build)
+        run([bash, '-c', f"export PATH='{posix_path}'; cd '{bdir}' && {cfg_cmd}"], env=env)
+        run([bash, '-c', f"export PATH='{posix_path}'; cd '{bdir}' && make -j{jobs}"], env=env)
+        for tool in ('ffmpeg.exe', 'ffprobe.exe'):
+            shutil.copyfile(build / tool, out / 'bin' / tool)
+    else:
+        run([src / 'configure', '--prefix=' + str(work / 'ffmpeg-install'), *common,
+             '--extra-ldflags=-static-libgcc'], cwd=build)
+        run(['make', f'-j{jobs}'], cwd=build)
+        for tool in ('ffmpeg', 'ffprobe'):
+            shutil.copyfile(build / tool, out / 'bin' / tool)
+            os.chmod(out / 'bin' / tool, 0o755)
     shutil.copyfile(src / 'COPYING.LGPLv2.1', out / 'licenses/COPYING.ffmpeg')
 
 
@@ -345,6 +411,7 @@ def main():
     parts['vulkan'] = lambda: vulkan_headers(work, out)
     if WINDOWS:
         parts['wheels'] = lambda: wheels(out)
+        parts['ffmpeg'] = lambda: ffmpeg(work, out, a.jobs)
     else:
         parts.update({
             'llvm': lambda: llvm(work, out),

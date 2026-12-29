@@ -147,6 +147,13 @@ jobs:
             Expand-Archive $zip "$t/$i"
           }
           $mingw = (Get-ChildItem "$t/0" -Directory)[0].FullName
+          if (!(Get-Command nasm -ErrorAction SilentlyContinue) -and !(Test-Path 'C:\Program Files\NASM\nasm.exe')) {
+            choco install -y nasm --no-progress
+          }
+          if (Test-Path 'C:\Program Files\NASM') { $env:PATH = "C:\Program Files\NASM;$env:PATH" }
+          if (!(Test-Path 'C:\msys64\usr\bin\make.exe') -and (Test-Path 'C:\msys64\usr\bin\pacman.exe')) {
+            & 'C:\msys64\usr\bin\pacman.exe' --noconfirm -S --needed make
+          }
           $env:PATH = "$mingw/bin;$t/2;$env:PATH"
           python tools/build_toolset.py --out toolset --work "$env:RUNNER_TEMP/toolset-work"
       - name: Release zip (with its own Python and the toolset)

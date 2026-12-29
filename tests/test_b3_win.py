@@ -304,6 +304,42 @@ def test_android_setup_preserves_zero_jobs():
         eq(seen_jobs, [0, 2], 'desktop 8 GB setup passes RAM-capped build_jobs (2) to step_build')
 
 
+def test_bundled_ffmpeg_bin_on_path():
+    """Bundled toolset/bin/ffmpeg(.exe) is exposed as found['bin'] and prepended to PATH in play()."""
+    with tempfile.TemporaryDirectory() as tmp:
+        old_ts = os.environ.get('B3_TOOLSET')
+        ts = Path(tmp) / 'toolset'
+        (ts / 'bin').mkdir(parents=True)
+        exe_name = 'ffmpeg.exe' if os.name == 'nt' else 'ffmpeg'
+        (ts / 'bin' / exe_name).write_bytes(b'')
+        os.environ['B3_TOOLSET'] = str(ts)
+        try:
+            w = fresh(tmp)
+            found = w.tools({})
+            eq(found.get('bin'), ts / 'bin', 'tools() locates bundled toolset/bin when ffmpeg is present')
+            exe = w.WIN / f'build/b3/bayonetta3{w.EXE}'
+            exe.parent.mkdir(parents=True)
+            exe.write_bytes(b'')
+            (w.WIN / 'run/b3').mkdir(parents=True)
+            os.environ['B3_CONFIG'] = str(Path(tmp) / 'b3.conf')
+            seen_path = []
+            real_run = w.subprocess.run
+            w.subprocess.run = lambda argv, env=None, cwd=None: (
+                seen_path.append(env.get('PATH', '')), subprocess.CompletedProcess(argv, 0))[1]
+            try:
+                w.main(['play'])
+            finally:
+                w.subprocess.run = real_run
+                os.environ.pop('B3_CONFIG', None)
+            check(seen_path and seen_path[0].startswith(str(ts / 'bin')),
+                  f'play() prepends toolset/bin to PATH: {seen_path}')
+        finally:
+            if old_ts is None:
+                os.environ.pop('B3_TOOLSET', None)
+            else:
+                os.environ['B3_TOOLSET'] = old_ts
+
+
 def main():
     tests = [v for k, v in sorted(globals().items()) if k.startswith('test_') and callable(v)]
     for test in tests:

@@ -360,6 +360,7 @@ def tools(settings):
         found['cc'] = found['cxx'] and found['cxx'].with_name(found['cxx'].name.replace('clang++', 'clang'))
         found['opus'] = Path(given['opus']) if given.get('opus') else (
             ts / 'bin/libopus.dll' if (ts / 'bin/libopus.dll').is_file() else t / 'opus/libopus.dll')
+        found['bin'] = ts / 'bin' if (ts / 'bin/ffmpeg.exe').is_file() else None  # bundled VP9 fallback decoder
     elif ANDROID:
         lib, bin_dir = ANDROID_LIB, android_bin()
         found = {
@@ -656,13 +657,13 @@ def step_deps(settings, log):
     gaps = [k for k in ('spirv_val', 'decoder', 'python') if not found[k]]
     if gaps:
         raise SetupError(f'still missing after deps: {", ".join(gaps)}')
-    if os.name == 'nt':  # the cutscenes are VP9 WebM, decoded by Media Foundation (runtime/src/movie_win.cpp)
+    if os.name == 'nt' and not found.get('bin'):  # VP9 cutscenes: Media Foundation unless bundled ffmpeg.exe is present
         probe = subprocess.run(['powershell', '-NoProfile', '-Command',
                                 '(Get-AppxPackage -Name Microsoft.VP9VideoExtensions).Version'],
                                capture_output=True, text=True)
         if probe.returncode == 0 and not probe.stdout.strip():
-            say('warning: the "VP9 Video Extensions" (Microsoft Store, free) are not installed: '
-                'without them the cutscenes stay blank')
+            say('warning: the "VP9 Video Extensions" (Microsoft Store, free) are not installed and no bundled '
+                'ffmpeg.exe was found: without either, cutscenes stay black')
 
 
 # ---- the steps that make game data -----------------------------------------------------------------------------------
@@ -943,6 +944,11 @@ def step_build(settings, log, jobs):
             for dll in ('libc++.dll', 'libunwind.dll'):  # llvm-mingw's C++ runtime
                 shutil.copyfile(runtime / dll if (runtime / dll).exists() else found['cxx'].parent / dll, build / dll)
             shutil.copyfile(found['opus'], build / 'libopus.dll')
+            if found.get('bin'):
+                for tool in ('ffmpeg.exe', 'ffprobe.exe'):
+                    src = found['bin'] / tool
+                    if src.is_file():
+                        shutil.copyfile(src, build / tool)
         else:  # the shared libraries the game loads, beside it (play puts this folder on LD_LIBRARY_PATH)
             libs = [found['opus']] if found['opus'].is_file() else []
             if found.get('sdl3'):
@@ -1315,13 +1321,13 @@ def play(a):
         base.pop(name, None)
     base.update(conf_env(conf))
     base['NX_SETTINGS_FILE'] = str(conf.resolve())  # the in-game settings panel (F1) saves its changes here
+    found = tools(settings)
     if not WINDOWS:
         # Linux: the libraries copied beside the game (SDL3, libopus) and the release's ffmpeg/ffprobe (cutscenes).
-        found = tools(settings)
         libdirs = [str(WIN / 'build/b3'), str(WIN / 'build/prog1')]
         base['LD_LIBRARY_PATH'] = os.pathsep.join(libdirs + [base.get('LD_LIBRARY_PATH', '')]).rstrip(os.pathsep)
-        if found.get('bin'):
-            base['PATH'] = os.pathsep.join([str(found['bin']), base.get('PATH', '')])
+    if found.get('bin'):  # bundled ffmpeg/ffprobe (Linux cutscenes; Windows VP9 fallback when MF lacks VP9)
+        base['PATH'] = os.pathsep.join([str(found['bin']), base.get('PATH', '')])
     log = Path(base.get('NX_LOG') or WIN / 'logs/game.log')
     log.parent.mkdir(parents=True, exist_ok=True)
     program, switches = 0, 0

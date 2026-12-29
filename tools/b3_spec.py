@@ -141,8 +141,21 @@ def cpu_name():
 
 
 def gpu_names(root=None):
-    """Every display adapter's name: Windows' list, else lspci; plus the Vulkan device a past run logged."""
+    """Every display adapter's name: the Vulkan device a past run logged (fast, authoritative), else Windows' list or
+    lspci."""
     names = []
+    if root:  # the game's own log names the Vulkan device it used: the surest name there is (and avoids PowerShell)
+        for log in [Path(root) / ('private/win/logs/game.log' if sys.platform == 'win32' else 'private/b3.log')]:
+            try:
+                with log.open('rb') as f:
+                    head = f.read(65536).decode('utf-8', errors='replace')
+                m = re.search(r'nvn/vk: using GPU \d+, ([^(\n]+)', head)
+                if m:
+                    names.append(m.group(1).strip())
+            except OSError:
+                pass
+    if names:
+        return names
     try:
         if sys.platform == 'win32':
             out = subprocess.run(['powershell', '-NoProfile', '-Command',
@@ -154,14 +167,6 @@ def gpu_names(root=None):
             names += [l.split(': ', 1)[1] for l in out.splitlines() if re.search(r'VGA|3D|Display', l) and ': ' in l]
     except (OSError, subprocess.SubprocessError):
         pass
-    if root:  # the game's own log names the Vulkan device it used: the surest name there is
-        for log in [Path(root) / ('private/win/logs/game.log' if sys.platform == 'win32' else 'private/b3.log')]:
-            try:
-                m = re.search(r'nvn/vk: using GPU \d+, ([^(\n]+)', log.read_text(errors='replace'))
-                if m:
-                    names.append(m.group(1).strip())
-            except OSError:
-                pass
     return names
 
 
