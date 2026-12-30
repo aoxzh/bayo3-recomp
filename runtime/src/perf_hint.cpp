@@ -206,6 +206,14 @@ std::mutex g_lock;
 std::vector<int32_t> g_tids;
 void* g_session = nullptr;
 bool g_dirty = false;
+int64_t g_target_ns = [] {
+    const char* cap = std::getenv("NX_FPS_CAP");
+    const int fps = cap ? std::atoi(cap) : 0;
+    const char* hz_env = std::getenv("NX_DISPLAY_HZ");
+    const int hz = hz_env ? std::atoi(hz_env) : 0;
+    const int eff = (fps > 0 && fps < 60) ? fps : (hz >= 30 && hz < 60 ? hz : 0);
+    return eff > 0 ? 1'000'000'000ll / int64_t(eff) : 16'666'667ll;
+}();
 
 }  // namespace
 
@@ -253,16 +261,23 @@ void perf_hint_frame(int64_t ns) {
     const Api& a = api();
     if (!a.ok || ns <= 0) return;
     std::lock_guard lk(g_lock);
-    if (g_dirty && !g_tids.empty()) {  // a new thread made part of the frame: a session with all of them
+    if (g_dirty && !g_tids.empty()) {  // a new thread or target rate: a session with all active frame threads
         if (g_session) a.close(g_session);
-        // The ADPF target is the frame period: 33.3 ms when NX_FPS_CAP holds the game at 30 fps (nvn_queue.cpp).
-        const char* cap = std::getenv("NX_FPS_CAP");
-        int64_t target = cap && std::atoi(cap) > 0 && std::atoi(cap) <= 30 ? 33'333'333 : 16'666'667;
-        g_session = a.create(a.get_manager(), g_tids.data(), g_tids.size(), target);
+        g_session = a.create(a.get_manager(), g_tids.data(), g_tids.size(), g_target_ns);
         g_dirty = false;
-        log("adpf: %s for %zu threads", g_session ? "session made" : "no session", g_tids.size());
+        log("adpf: %s for %zu threads (target %.1f ms)", g_session ? "session made" : "no session", g_tids.size(),
+            double(g_target_ns) / 1e6);
     }
     if (g_session) a.report(g_session, ns);
+}
+
+void perf_hint_set_fps_cap(int fps) {
+    const int64_t target = (fps > 0 && fps < 60) ? (1'000'000'000ll / int64_t(fps)) : 16'666'667ll;
+    std::lock_guard lk(g_lock);
+    if (g_target_ns != target) {
+        g_target_ns = target;
+        g_dirty = true;
+    }
 }
 #else
 void gpu_turbo() {}
@@ -273,6 +288,7 @@ void perf_hint_thread() {
     pin_perf_cores();
 }
 void perf_hint_frame(int64_t) {}
+void perf_hint_set_fps_cap(int) {}
 #endif
 
 }  // namespace nx::plat

@@ -266,7 +266,7 @@ struct Texture : Object {
 
 struct Window : Object {
     std::vector<uint64_t> textures;  // guest NVNtexture*
-    int active = 0, next = 0, interval = 1;
+    int active = 0, next = 0, interval = 1, guest_interval = 1;
     int32_t crop[4] = {};  // nvnWindowSetCrop: x, y, width, height of the texture shown (0 wide: all of it)
     int32_t guest_crop[4] = {};  // what the game set (crop is widened under NX_ULTRAWIDE); nvnWindowGetCrop returns it
 };
@@ -503,5 +503,8 @@ void format_block(uint32_t format, uint32_t& block_w, uint32_t& block_h, uint32_
 
 // Bytes a texture built from `builder` occupies in its pool (nvn_texture_layout.cpp).
 uint64_t texture_storage_size(CPU& c, uint64_t builder);
+
+// Live FPS cap update (nvn_queue.cpp): 1..59 holds present interval >= ceil(60/fps); <=0 or >=60 removes the floor.
+void set_fps_cap(int fps);
 
 }  // namespace nx::nvn

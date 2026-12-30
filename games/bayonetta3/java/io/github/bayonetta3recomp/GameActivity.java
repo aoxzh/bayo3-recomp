@@ -43,6 +43,7 @@ public class GameActivity extends NativeActivity {
     // Registered by the runtime (platform_android.cpp ANativeActivity_onCreate); a library without them throws.
     private static native void nativeMenu(boolean open);
     private static native void nativeTouch(int show);
+    private static native void nativeProfile(int fpsCap, int displayHz);
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private Dialog menu;
@@ -126,10 +127,13 @@ public class GameActivity extends NativeActivity {
         final Ui.Row fps = new Ui.Row(this, Tr.t("Frame rate"), null);
         final int[] pi = {index(PROFILES, cfg == null ? Config.SAVER : cfg.profile())};
         fps.stepper = dir -> {
-            if (cfg == null) return;
             pi[0] = (pi[0] + dir + PROFILES.length) % PROFILES.length;
-            cfg.setProfile(PROFILES[pi[0]][0]);
-            save(cfg);
+            final String chosen = PROFILES[pi[0]][0];
+            if (cfg != null) {
+                cfg.setProfile(chosen);
+                save(cfg);
+            }
+            if (applyProfileLive(chosen)) startProfile = chosen;
             showProfile(fps, PROFILES[pi[0]]);
         };
         showProfile(fps, PROFILES[pi[0]]);
@@ -214,6 +218,18 @@ public class GameActivity extends NativeActivity {
     private void gap(LinearLayout l, float h) {
         View v = new View(this);
         l.addView(v, new LinearLayout.LayoutParams(1, dp(h)));
+    }
+
+    private static boolean applyProfileLive(String p) {
+        int cap = Config.SAVER.equals(p) ? 30 : 60;
+        int hz = Config.BALANCED.equals(p) ? 40 : 0;
+        try {
+            nativeProfile(cap, hz);
+            return true;
+        } catch (Throwable t) {
+            Log.w(TAG, "nativeProfile: " + t);
+            return false;
+        }
     }
 
     private void showProfile(Ui.Row row, String[] p) {

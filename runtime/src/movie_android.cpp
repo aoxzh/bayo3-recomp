@@ -1,14 +1,15 @@
 // Android hardware video decode for the cutscene path: the libmediandk half of movie_android.h.
 //
 // The shape of the job is fixed by movie.cpp: produce NV12 (w*h luma, then w*h/2 interleaved chroma) and hand it
-// over one frame at a time. MediaCodec produces exactly that layout in ByteBuffer mode — the output format reports
-// COLOR_FormatYUV420SemiPlanar (0x15) for these VP9 movies — so the work here is (a) driving the extractor/codec
-// loop, (b) removing the codec's row padding, and (c) rescaling when the caller asked for a different size.
+// over one frame at a time. MediaCodec decoders on Android return either semi-planar NV12 (0x15) or planar I420/YV12
+// (0x13 on MediaTek / Codec2 software VP9) in ByteBuffer mode, alongside optional MediaImage2 ("image-data") plane
+// descriptors and crop/stride padding — movie_android_yuv.h normalizes all of those layouts into tight NV12.
 //
 // Device behavior can vary:
 //   * AMediaExtractor_setDataSource(path) may fail, so the file is opened and handed to setDataSourceFd instead.
 //   * Output format changes can alter the padded stride and slice height; honor the current format for each buffer.
 #include "movie_android.h"
+#include "movie_android_yuv.h"
 
 #include <android/log.h>
 #include <media/NdkMediaCodec.h>
@@ -32,28 +33,12 @@
 namespace nx::movie_android {
 namespace {
 
-constexpr uint32_t kColorFormatSemiPlanar = 0x15;  // COLOR_FormatYUV420SemiPlanar: NV12
-
 // The container's own frame rate, used only for movie.cpp's wall-clock pacing. These movies are 30 fps and most
 // webm tracks do not carry a rational rate, so 30 is the honest fallback rather than a divide-by-zero.
 double read_fps(AMediaFormat* f) {
     int32_t num = 0;
     if (!AMediaFormat_getInt32(f, AMEDIAFORMAT_KEY_FRAME_RATE, &num) || num <= 0) return 30.0;
     return double(num);
-}
-
-// Nearest-neighbour is enough here: this only runs when the guessed plane size was wrong, and the alternative
-// (a scaler dependency on Android) is not worth it for one corrective path per movie.
-void blit_plane(uint8_t* dst, uint32_t dst_w, uint32_t dst_h, const uint8_t* src, uint32_t src_w, uint32_t src_h,
-                uint32_t src_stride, uint32_t pixel_stride, uint32_t src_offset) {
-    for (uint32_t y = 0; y < dst_h; y++) {
-        const uint32_t sy = src_h == dst_h ? y : (uint32_t)(uint64_t(y) * src_h / dst_h);
-        const uint8_t* row = src + size_t(sy) * src_stride;
-        for (uint32_t x = 0; x < dst_w; x++) {
-            const uint32_t sx = src_w == dst_w ? x : (uint32_t)(uint64_t(x) * src_w / dst_w);
-            dst[size_t(y) * dst_w + x] = row[size_t(sx) * pixel_stride + src_offset];
-        }
-    }
 }
 
 class MediaCodecStream final : public Stream {
@@ -143,6 +128,7 @@ class MediaCodecStream final : public Stream {
     }
 
     bool next(std::vector<uint8_t>& nv12, int64_t& pts_us) override {
+        if (output_eos_) return false;
         for (int guard = 0; guard < 6000; guard++) {
             if (stopped_.load(std::memory_order_relaxed)) return false;
             if (!input_done_) feed_input();
@@ -155,16 +141,24 @@ class MediaCodecStream final : public Stream {
             }
             if (ob == AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED || ob == AMEDIACODEC_INFO_TRY_AGAIN_LATER) continue;
             if (ob < 0) return false;
-            if (info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) {
+            const bool eos = (info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) != 0;
+            if (eos) output_eos_ = true;
+            if (info.size <= 0) {
                 AMediaCodec_releaseOutputBuffer(codec_, size_t(ob), false);
-                return false;
+                if (eos) return false;
+                continue;
             }
+            if (!has_layout_) refresh_format();
             size_t cap = 0;
             uint8_t* buf = AMediaCodec_getOutputBuffer(codec_, size_t(ob), &cap);
-            const bool ok = buf && convert(buf, cap, nv12);
+            const bool valid_off = buf && info.offset >= 0 && size_t(info.offset) < cap;
+            const bool ok = valid_off &&
+                            yuv::convert_to_nv12(buf + size_t(info.offset), cap - size_t(info.offset), layout_, out_w_,
+                                                 out_h_, nv12);
             pts_us = int64_t(info.presentationTimeUs);
             AMediaCodec_releaseOutputBuffer(codec_, size_t(ob), false);  // no render: this is not a screen
             if (ok) return true;
+            if (eos) return false;
             // A frame we cannot lay out is skipped rather than ending playback: the next one may be fine.
         }
         return false;
@@ -175,6 +169,7 @@ class MediaCodecStream final : public Stream {
         if (AMediaExtractor_seekTo(ex_, 0, AMEDIAEXTRACTOR_SEEK_CLOSEST_SYNC) != AMEDIA_OK) return false;
         AMediaCodec_flush(codec_);
         input_done_ = false;
+        output_eos_ = false;
         return true;
     }
 
@@ -226,48 +221,44 @@ class MediaCodecStream final : public Stream {
         AMediaFormat_getInt32(of, AMEDIAFORMAT_KEY_HEIGHT, &h);
         if (!AMediaFormat_getInt32(of, AMEDIAFORMAT_KEY_STRIDE, &stride) || stride <= 0) stride = w;
         if (!AMediaFormat_getInt32(of, AMEDIAFORMAT_KEY_SLICE_HEIGHT, &slice) || slice <= 0) slice = h;
+
+        yuv::FormatInfo fi{};
+        fi.width = w > 0 ? uint32_t(w) : src_w_;
+        fi.height = h > 0 ? uint32_t(h) : src_h_;
+        fi.stride = stride > 0 ? uint32_t(stride) : fi.width;
+        fi.slice_height = slice > 0 ? uint32_t(slice) : fi.height;
+        fi.color_format = cf >= 0 ? uint32_t(cf) : yuv::kColorYUV420SemiPlanar;
+
+        int32_t cl = 0, ct = 0, cr = 0, cb = 0;
+        if (AMediaFormat_getInt32(of, "crop-left", &cl) && AMediaFormat_getInt32(of, "crop-top", &ct) &&
+            AMediaFormat_getInt32(of, "crop-right", &cr) && AMediaFormat_getInt32(of, "crop-bottom", &cb)) {
+            fi.has_crop = true;
+            fi.crop_left = cl;
+            fi.crop_top = ct;
+            fi.crop_right = cr;
+            fi.crop_bottom = cb;
+        }
+        void* img = nullptr;
+        size_t img_size = 0;
+        if (AMediaFormat_getBuffer(of, "image-data", &img, &img_size) && img && img_size > 0) {
+            fi.image_data = img;
+            fi.image_data_size = img_size;
+        }
+
+        layout_ = yuv::resolve_layout(fi);
+        has_layout_ = layout_.width > 0 && layout_.height > 0;
         AMediaFormat_delete(of);
-        stride_ = uint32_t(stride > 0 ? stride : 0);
-        slice_ = uint32_t(slice > 0 ? slice : 0);
-        // The decoder's own size can differ from the track's after a format change (e.g. a crop); keep the stream's
-        // coded size for layout and only trust stride/slice for padding.
-        if (w > 0 && h > 0) {
-            src_w_ = uint32_t(w);
-            src_h_ = uint32_t(h);
-        }
-        if (cf >= 0 && uint32_t(cf) != kColorFormatSemiPlanar)
-            log_line("warning: color format 0x%x is not semi-planar; layout may be wrong", unsigned(cf));
-        log_line("output %ux%u stride %u slice %u (color 0x%x)", src_w_, src_h_, stride_, slice_, unsigned(cf));
-    }
 
-    bool convert(const uint8_t* buf, size_t cap, std::vector<uint8_t>& nv12) {
-        const uint32_t stride = stride_ ? stride_ : src_w_;
-        const uint32_t slice = slice_ ? slice_ : src_h_;
-        const size_t luma_needed = size_t(stride) * size_t(slice);
-        if (cap < luma_needed) return false;
-        const uint8_t* y = buf;
-        // Chroma follows the luma slab. Its row count and stride are the half-size of the luma ones, but the
-        // decoder may keep the luma stride for the UV rows; treat the slab as stride*slice/2 bytes, which covers
-        // both conventions, and read a UV pair with the luma stride of width/2 pairs.
-        const uint8_t* uv = buf + luma_needed;
-        const size_t uv_needed = luma_needed / 2;
-        if (cap < luma_needed + uv_needed) return false;
-
-        const bool same = src_w_ == out_w_ && src_h_ == out_h_;
-        nv12.resize(size_t(out_w_) * out_h_ * 3 / 2);
-        if (same && stride == src_w_ && slice == src_h_) {
-            // The common case: already tight NV12, one copy.
-            std::memcpy(nv12.data(), y, size_t(src_w_) * src_h_);
-            std::memcpy(nv12.data() + size_t(src_w_) * src_h_, uv, size_t(src_w_) * src_h_ / 2);
-            return true;
+        stride_ = fi.stride;
+        slice_ = fi.slice_height;
+        if (layout_.width > 0 && layout_.height > 0) {
+            src_w_ = layout_.width;
+            src_h_ = layout_.height;
         }
-        blit_plane(nv12.data(), out_w_, out_h_, y, src_w_, src_h_, stride, 1, 0);
-        // The UV slab's rows hold width/2 interleaved pairs, so a "row" is `stride` bytes for the luma width.
-        blit_plane(nv12.data() + size_t(out_w_) * out_h_, out_w_ / 2, out_h_ / 2, uv, src_w_ / 2, src_h_ / 2, stride,
-                   2, 0);
-        blit_plane(nv12.data() + size_t(out_w_) * out_h_ + 1, out_w_ / 2, out_h_ / 2, uv, src_w_ / 2, src_h_ / 2,
-                   stride, 2, 1);
-        return true;
+        if (!layout_.known_color)
+            log_line("warning: unknown color format 0x%x; falling back to semi-planar NV12", unsigned(cf));
+        log_line("output %ux%u stride %u slice %u (color 0x%x, %s)", src_w_, src_h_, stride_, slice_, unsigned(cf),
+                 layout_.kind);
     }
 
     void close() {
@@ -287,8 +278,11 @@ class MediaCodecStream final : public Stream {
     AMediaCodec* codec_ = nullptr;
     bool started_ = false;
     bool input_done_ = false;
+    bool output_eos_ = false;
+    bool has_layout_ = false;
     uint32_t src_w_ = 0, src_h_ = 0, out_w_ = 0, out_h_ = 0;
     uint32_t stride_ = 0, slice_ = 0;
+    yuv::Layout layout_{};
     double fps_ = 30.0;
     std::atomic<bool> stopped_{false};
 };

@@ -514,7 +514,8 @@ void WindowInitialize(CPU& c) {  // NVNboolean (NVNwindow*, const NVNwindowBuild
     for (int k = 0; k < n; k++) w.textures.push_back(driver(c, "nvnWindowBuilderGetTexture", {builder, uint64_t(k)}));
     w.active = int(driver(c, "nvnWindowBuilderGetNumActiveTextures", {builder}));
     if (w.active <= 0 || w.active > n) w.active = n;
-    w.interval = int(driver(c, "nvnWindowBuilderGetPresentInterval", {builder}));
+    w.guest_interval = int(driver(c, "nvnWindowBuilderGetPresentInterval", {builder}));
+    w.interval = w.guest_interval;
     log("nvn: window %llx: %d textures (%d active), present interval %d", (unsigned long long)guest, n, w.active, w.interval);
     c.x[0] = 1;
 }
@@ -551,9 +552,16 @@ void WindowSetNumActiveTextures(CPU& c) {
     if (auto* w = get<Window>(c.x[0])) w->active = std::max(1, std::min(int(c.x[1]), int(w->textures.size())));
 }
 
+uint32_t present_interval_floor();
+
+int effective_present_interval(int asked) {
+    const uint32_t floor_interval = present_interval_floor();
+    return floor_interval && asked < int(floor_interval) ? int(floor_interval) : asked;
+}
+
 void WindowGetPresentInterval(CPU& c) {
     auto* w = get<Window>(c.x[0]);
-    c.x[0] = w ? uint64_t(w->interval) : 1;
+    c.x[0] = w ? uint64_t(effective_present_interval(w->guest_interval)) : 1;
 }
 
 // NX_FPS_CAP=<fps> (the launcher's "Frame rate cap"): the lowest present interval the window accepts, 60/fps. Bayonetta
@@ -562,21 +570,29 @@ void WindowGetPresentInterval(CPU& c) {
 // NX_MAX_INTERVAL nor its governor exists here: the cap has to be applied where this build does see the interval,
 // nvnWindowSetPresentInterval. The panel's clock follows it too (display_slot), so the frame time the game measures is
 // the capped period. A value of 60 or an unset variable leaves the cap disabled.
-uint32_t present_interval_floor() {
-    static const uint32_t floor_interval = [] {
+uint32_t fps_cap_to_floor(int fps) {
+    // 60 is not a cap: the panel already refreshes at 60 (display_period_ns), so any interval above 1 is the game's
+    // own 30 fps mode, not something this floor should hold it to. Returning 1 here made `capped` true, which hands
+    // the panel's clock to the interval the game asks for -- and since the game asks for 2, "cap at 60" produced a
+    // 33 ms panel period, i.e. 30 fps. Measured on Windows: NX_FPS_CAP=60 held 30.0 fps, unset held 59-60 fps.
+    if (fps < 1 || fps >= 60) return 0u;
+    // Round up, so a cap of 40 holds interval 2 (30 fps) rather than 1.5 (which cannot be asked for).
+    return uint32_t((60 + fps - 1) / fps);
+}
+
+std::atomic<uint32_t>& present_interval_floor_cell() {
+    static std::atomic<uint32_t> cell{[] {
         const char* e = std::getenv("NX_FPS_CAP");
         const int fps = e ? std::atoi(e) : 0;
-        // 60 is not a cap: the panel already refreshes at 60 (display_period_ns), so any interval above 1 is the game's
-        // own 30 fps mode, not something this floor should hold it to. Returning 1 here made `capped` true, which hands
-        // the panel's clock to the interval the game asks for -- and since the game asks for 2, "cap at 60" produced a
-        // 33 ms panel period, i.e. 30 fps. Measured on Windows: NX_FPS_CAP=60 held 30.0 fps, unset held 59-60 fps.
-        if (fps < 1 || fps >= 60) return 0u;
-        // Round up, so a cap of 40 holds interval 2 (30 fps) rather than 1.5 (which cannot be asked for).
-        const uint32_t iv = uint32_t((60 + fps - 1) / fps);
-        log("nvn: NX_FPS_CAP=%s: present interval held at least %u (~%d fps)", e, iv, int(60 / iv));
+        const uint32_t iv = fps_cap_to_floor(fps);
+        if (iv) log("nvn: NX_FPS_CAP=%s: present interval held at least %u (~%d fps)", e, iv, int(60 / iv));
         return iv;
-    }();
-    return floor_interval;
+    }()};
+    return cell;
+}
+
+uint32_t present_interval_floor() {
+    return present_interval_floor_cell().load(std::memory_order_relaxed);
 }
 
 // Our governor over the game's (NX_GOVERNOR; on by default on Android unless NX_MAX_INTERVAL is set). The game's own
@@ -803,9 +819,9 @@ void WindowSetPresentInterval(CPU& c) {
 #endif
     if (auto* w = get<Window>(c.x[0])) {
         int asked = int(c.x[1]);
+        w->guest_interval = asked;
         // A cap only ever lowers the frame rate: an interval the game asks for that is already slow enough is kept.
-        const uint32_t floor_interval = present_interval_floor();
-        const int interval = floor_interval && asked < int(floor_interval) ? int(floor_interval) : asked;
+        const int interval = effective_present_interval(asked);
         static int logged = 0;
         if (w->interval != interval && logged++ < 50)
             log("nvn: window present interval %d -> %d (frame %llu)", w->interval, interval, (unsigned long long)g_frame.load());
@@ -956,6 +972,7 @@ void QueuePresentTexture(CPU& c) {
             }
         }
         uint64_t t1 = plat::monotonic_ns();
+        w->interval = effective_present_interval(w->guest_interval);
         display_slot(w->interval);
         {  // The guest's present over 50 ms after its last: the game's own frame, or the wait for the replay/pacing.
             static uint64_t last_in = 0;
@@ -1049,6 +1066,15 @@ NX_HLE("nvnWindowAcquireTexture", WindowAcquireTexture);
 NX_HLE("nvnWindowGetNumTextures", WindowGetNumTextures);
 NX_HLE("nvnWindowGetNumActiveTextures", WindowGetNumActiveTextures);
 NX_HLE("nvnWindowSetNumActiveTextures", WindowSetNumActiveTextures);
+void set_fps_cap(int fps) {
+    const uint32_t iv = fps_cap_to_floor(fps);
+    present_interval_floor_cell().store(iv, std::memory_order_relaxed);
+    if (iv)
+        log("nvn: FPS cap -> %d: present interval held at least %u (~%d fps)", fps, iv, int(60 / iv));
+    else
+        log("nvn: FPS cap -> %d (uncapped present interval)", fps);
+}
+
 NX_HLE("nvnWindowGetPresentInterval", WindowGetPresentInterval);
 NX_HLE("nvnWindowSetPresentInterval", WindowSetPresentInterval);
 

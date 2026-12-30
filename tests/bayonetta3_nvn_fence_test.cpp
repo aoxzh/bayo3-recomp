@@ -153,8 +153,19 @@ try{
     QueueFenceSync(q);auto before_reinit=get<Sync>(sync)->command_fence.load();initialize(sync);run_one();
     check(before_reinit->complete && !get<Sync>(sync)->command_fence.load(),"old queue callback cannot mutate replacement Sync");
     QueueFenceSync(q);auto queue_a=get<Sync>(sync)->command_fence.load();QueueFenceSync(q);auto queue_b=get<Sync>(sync)->command_fence.load();
-    run_one();check(queue_a->complete && !queue_b->complete && get<Sync>(sync)->command_fence.load()==queue_b,"old queue callback cannot replace newer queue ticket");
+    run_one();check(queue_a->complete && !queue_b->complete && get<Sync>(sync)->command_fence.load()==queue_b,"old queue completion leaves newer queue ticket");
     run_one();check(queue_b->complete,"latest queue ticket completes");
+    // Live FPS cap switching updates effective present intervals without requiring another guest SetPresentInterval call.
+    constexpr uint64_t win=0x3000;make<Window>(win);
+    set_fps_cap(30);
+    {CPU c{};c.x[0]=win;c.x[1]=1;WindowSetPresentInterval(c);}
+    check(get<Window>(win)->guest_interval==1 && get<Window>(win)->interval==2,"30 fps cap clamps interval 1 -> 2 while keeping guest request");
+    {CPU c{};c.x[0]=win;WindowGetPresentInterval(c);check(c.x[0]==2,"WindowGetPresentInterval reflects active 30 fps cap");}
+    set_fps_cap(60);
+    {CPU c{};c.x[0]=win;WindowGetPresentInterval(c);check(c.x[0]==1 && effective_present_interval(get<Window>(win)->guest_interval)==1,"switching live to 60 uncapped restores guest interval 1");}
+    set_fps_cap(30);
+    {CPU c{};c.x[0]=win;WindowGetPresentInterval(c);check(c.x[0]==2 && effective_present_interval(get<Window>(win)->guest_interval)==2,"switching live back to 30 clamps interval 1 -> 2 immediately");}
+    set_fps_cap(0);
     puts("PASS: production fence immediate arm, real completion gate, host wait, reinitialize, frozen nested lists and queue/command generations");
 }catch(const std::exception& e){std::fprintf(stderr,"FAIL: %s\n",e.what());return 1;}
 }

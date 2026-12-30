@@ -54,10 +54,12 @@
 
 namespace nx::nvn {
 void pipeline_cache_flush();  // nvn_pipeline_cache.cpp; the platform's normal exit path calls it
+void set_fps_cap(int fps);    // nvn_queue.cpp: live FPS cap update from the in-game menu
 }
 
 namespace nx {
 void boot();
+void set_display_hz(int hz);  // hle_vi.cpp: live display clock update from the in-game menu
 }
 
 namespace nx::plat {
@@ -624,6 +626,15 @@ void JNICALL native_touch(JNIEnv*, jclass, jint show) {
     nx::log("android: touch controls %d (in-game menu)", int(show));
 }
 
+void JNICALL native_profile(JNIEnv*, jclass, jint fps_cap, jint display_hz) {
+    const int cap = int(fps_cap), hz = int(display_hz);
+    nx::nvn::set_fps_cap(cap);
+    nx::set_display_hz(hz);
+    const int adpf_fps = (cap > 0 && cap < 60) ? cap : (hz >= 30 && hz < 60 ? hz : 60);
+    nx::plat::perf_hint_set_fps_cap(adpf_fps);
+    nx::log("android: profile updated live (NX_FPS_CAP=%d, NX_DISPLAY_HZ=%d)", cap, hz);
+}
+
 // An activity without these methods (another shell, an older APK) keeps the plain NativeActivity behaviour.
 void register_menu_natives(ANativeActivity* activity) {
     JNIEnv* env = activity->env;
@@ -633,6 +644,11 @@ void register_menu_natives(ANativeActivity* activity) {
         {"nativeTouch", "(I)V", reinterpret_cast<void*>(native_touch)},
     };
     if (env->RegisterNatives(c, methods, 2) != 0 || env->ExceptionCheck()) env->ExceptionClear();
+    // Registered separately so an older APK without nativeProfile still gets nativeMenu and nativeTouch.
+    static const JNINativeMethod profile_method[] = {
+        {"nativeProfile", "(II)V", reinterpret_cast<void*>(native_profile)},
+    };
+    if (env->RegisterNatives(c, profile_method, 1) != 0 || env->ExceptionCheck()) env->ExceptionClear();
     env->DeleteLocalRef(c);
 }
 

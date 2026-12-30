@@ -1,6 +1,7 @@
 // nn::vi (display/layers) and nv:: (graphics driver setup) at the API level. The layer is the platform's window
 // (Win32 window / Android surface); its handle is the "native window" the game hands to vkCreateViSurfaceNN, which
 // the Vulkan bridge turns into the platform's surface.
+#include <atomic>
 #include <cstdlib>
 #include <memory>
 #include <mutex>
@@ -29,24 +30,40 @@ namespace nx {
 // 60: the game's gameplay step floors at one 60 Hz frame, so without them every frame at 120 Hz advanced 1/60 s and
 // gameplay ran at 2.00x (measured 2026-11-09, `measured probe` game/wall; 1.00 with the conversion). Movies, audio
 // and the fixed 30 fps scenes follow wall time either way (docs/WINDOWS-PORT-2026-11-03.md §9).
-uint64_t display_period_ns() {
-    static const uint64_t p = [] {
+namespace {
+
+uint64_t resolve_display_period_ns(int requested_hz, const char* req_source) {
+    int hz = requested_hz;
+    const char* source = req_source;
+    if (hz < 30 || hz > 360) {
+        hz = int(plat::screen_refresh_hz());
+        source = "the panel";
+    }
+    if (hz < 30 || hz > 360) {
+        b3::scene_clock_set_display_hz(60);
+        return uint64_t(16'666'667);
+    }
+    b3::scene_clock_set_display_hz(hz);
+    log("vi: display at %d Hz (%s)", hz, source);
+    return uint64_t(1'000'000'000ull / uint64_t(hz));
+}
+
+std::atomic<uint64_t>& display_period_cell() {
+    static std::atomic<uint64_t> cell{[] {
         const char* e = std::getenv("NX_DISPLAY_HZ");
-        int hz = e ? std::atoi(e) : 0;
-        const char* source = "NX_DISPLAY_HZ";
-        if (hz < 30 || hz > 360) {
-            hz = int(plat::screen_refresh_hz());
-            source = "the panel";
-        }
-        if (hz < 30 || hz > 360) {
-            b3::scene_clock_set_display_hz(60);
-            return uint64_t(16'666'667);
-        }
-        b3::scene_clock_set_display_hz(hz);
-        log("vi: display at %d Hz (%s)", hz, source);
-        return uint64_t(1'000'000'000ull / uint64_t(hz));
-    }();
-    return p;
+        return resolve_display_period_ns(e ? std::atoi(e) : 0, "NX_DISPLAY_HZ");
+    }()};
+    return cell;
+}
+
+}  // namespace
+
+uint64_t display_period_ns() {
+    return display_period_cell().load(std::memory_order_relaxed);
+}
+
+void set_display_hz(int hz) {
+    display_period_cell().store(resolve_display_period_ns(hz, "in-game profile"), std::memory_order_relaxed);
 }
 
 namespace {
