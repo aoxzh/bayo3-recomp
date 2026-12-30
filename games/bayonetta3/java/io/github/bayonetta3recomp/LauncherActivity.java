@@ -621,7 +621,8 @@ public final class LauncherActivity extends Activity {
         folderRow.stepper = d -> pickFolder();
 
         section(list, Tr.t("SUPPORT"));
-        Ui.Row share = row(list, Tr.t("Share a bug report"), Tr.t("A zip of nx.log, config.txt and the chip info, through the share sheet"));
+        Ui.Row share = row(list, Tr.t("Share a bug report"),
+                Tr.t("Plain-text report of nx.log, config.txt and chip info, through the share sheet"));
         share.value.setText("›");
         share.setOnClickListener(v -> shareReport());
         updatesRow = row(list, Tr.t("Check for updates"), Tr.t("When the launcher opens, ask GitHub whether a newer "
@@ -1241,7 +1242,7 @@ public final class LauncherActivity extends Activity {
 
     private void shareReport() { makeReport(false); }
 
-    // Report a bug: Report.java (the zip to Downloads and the filled-in issue page, else the share sheet).
+    // Report a bug: Report.java (the plain-text .txt report to Downloads and the filled-in issue page, else share).
     private void reportIssue() { makeReport(true); }
 
     private void makeReport(boolean issue) { Report.make(this, report(), data != null ? data.root : null, issue, gpu); }

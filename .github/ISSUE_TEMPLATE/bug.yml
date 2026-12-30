@@ -21,11 +21,13 @@ body:
   - type: textarea
     id: report
     attributes:
-      label: Bug report zip
-      description: Drag the zip from Report a bug here. It holds the logs and settings, no game files.
+      label: Full log report (.txt / .log, optional)
+      description: >-
+        Optional: drag the plain-text .txt report from "Report a bug" (or game.log / nx.log) here if full logs are
+        needed. Plain .txt / .log files only — please do not upload .zip / .rar / .7z archives.
   - type: textarea
     id: device
     attributes:
-      label: Version and device
-      description: Filled in by the launcher.
+      label: Version, device, and diagnostic summary
+      description: Automatically filled in by the launcher (no personal paths or game files).
       render: text

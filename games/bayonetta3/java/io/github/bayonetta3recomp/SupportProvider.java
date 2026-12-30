@@ -11,8 +11,8 @@ import android.provider.OpenableColumns;
 import java.io.File;
 import java.io.FileNotFoundException;
 
-// Hands the support zip (<cache>/support/<name>.zip, LauncherActivity.shareReport) to the app picked in the share sheet,
-// read-only and only through the URI permission the share intent grants. Nothing else is served.
+// Hands the plain-text support report (<cache>/support/<name>.txt, LauncherActivity.shareReport) or a downloaded
+// update APK to the target app, read-only and only through the URI permission the intent grants.
 public final class SupportProvider extends ContentProvider {
     // <package>.support (the manifest's ${applicationId}-style name, so a renamed test install has its own).
     static String authority(android.content.Context c) { return c.getPackageName() + ".support"; }
@@ -25,7 +25,8 @@ public final class SupportProvider extends ContentProvider {
 
     private File file(Uri uri) throws FileNotFoundException {
         String name = uri.getLastPathSegment();
-        if (name == null || name.contains("/") || !(name.endsWith(".zip") || name.endsWith(".apk"))) throw new FileNotFoundException(String.valueOf(uri));
+        if (name == null || name.contains("/") || !(name.endsWith(".txt") || name.endsWith(".apk")))
+            throw new FileNotFoundException(String.valueOf(uri));
         File f = new File(dir(getContext()), name);
         if (!f.isFile()) throw new FileNotFoundException(f.getPath());
         return f;
@@ -35,7 +36,7 @@ public final class SupportProvider extends ContentProvider {
 
     @Override public String getType(Uri uri) {
         String name = uri.getLastPathSegment();
-        return name != null && name.endsWith(".apk") ? "application/vnd.android.package-archive" : "application/zip";
+        return name != null && name.endsWith(".apk") ? "application/vnd.android.package-archive" : "text/plain";
     }
 
     @Override public ParcelFileDescriptor openFile(Uri uri, String mode) throws FileNotFoundException {

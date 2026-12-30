@@ -1803,7 +1803,7 @@ class Launcher(tk.Tk):
         self._set_status(_('Stopping…'))
 
     def make_report(self):
-        """The logs, crash reports and settings in one zip for an issue (tools/b3_report.py), and its folder opened."""
+        """The logs, crash reports and settings in one plain-text .txt file for an issue (tools/b3_report.py)."""
         import b3_report
         try:
             out = b3_report.make_report(self.root)
@@ -1819,8 +1819,8 @@ class Launcher(tk.Tk):
                 subprocess.Popen(['open' if sys.platform == 'darwin' else 'xdg-open', str(out.parent)])
         except OSError:
             pass  # the status line already names the file
-        # Our issue page, its form filled in (b3_report.issue_url): the player writes what happened, drags the zip
-        # in and submits. Signing in to GitHub is the only other step.
+        # Our issue page, pre-filled with a diagnostic digest (b3_report.issue_url); the player can optionally drag
+        # the .txt report in for full logs and submit.
         try:
             import webbrowser
             webbrowser.open(b3_report.issue_url(self.root, out))

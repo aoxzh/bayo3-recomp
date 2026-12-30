@@ -200,9 +200,9 @@ final class TrText {
         {"App folder", "应用文件夹", "アプリのフォルダー"},
         {"SUPPORT", "支持", "サポート"},
         {"Share a bug report", "分享 bug 报告", "不具合レポートを共有"},
-        {"A zip of nx.log, config.txt and the chip info, through the share sheet",
-                "把 nx.log、config.txt 和芯片信息打包成 zip，通过分享菜单发送",
-                "nx.log、config.txt、チップ情報の zip を共有メニューで送る"},
+        {"Plain-text report of nx.log, config.txt and chip info, through the share sheet",
+                "包含 nx.log、config.txt 和芯片信息的纯文本报告，通过分享菜单发送",
+                "nx.log、config.txt、チップ情報をまとめたプレーンテキストのレポートを共有メニューで送る"},
         {"Advanced", "高级", "詳細設定"},
         {"NX_KEY=value, one per line", "NX_KEY=值，每行一个", "NX_KEY=値、1 行に 1 つ"},
         {"Data folder: %s\nOther lines of config.txt, kept as they are. A line for a setting above is replaced by "
